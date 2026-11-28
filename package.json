@@ -1,21 +1,61 @@
 {
   "name": "molina-vscode",
   "displayName": "Molina",
-  "description": "Shows which lines you typed (green) and which were pasted or inserted (red), and reports to the Molina study app.",
-  "version": "0.1.0",
+  "description": "A dashboard in VS Code that shows which lines you typed (green) and which were pasted or inserted (red), maps your project, tells the story of how you built it, and reports to the Molina study app.",
+  "version": "0.2.0",
   "publisher": "bruno-nix",
   "license": "MIT",
   "icon": "media/icon.png",
-  "engines": { "vscode": "^1.85.0" },
-  "categories": ["Education", "Other"],
-  "activationEvents": ["onStartupFinished"],
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Education",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
-      { "command": "molina.showSummary", "title": "Molina: Show Summary" },
-      { "command": "molina.sendReport", "title": "Molina: Send Report Now" },
-      { "command": "molina.toggleHighlights", "title": "Molina: Toggle Highlights" },
-      { "command": "molina.resetTracking", "title": "Molina: Reset Tracking For This Workspace" }
+      {
+        "command": "molina.openDashboard",
+        "title": "Molina: Open Dashboard (big view)",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "molina.showSummary",
+        "title": "Molina: Show Summary"
+      },
+      {
+        "command": "molina.sendReport",
+        "title": "Molina: Send Report Now"
+      },
+      {
+        "command": "molina.toggleHighlights",
+        "title": "Molina: Toggle Highlights"
+      },
+      {
+        "command": "molina.exportStory",
+        "title": "Molina: Export Project Story"
+      },
+      {
+        "command": "molina.saveMapSvg",
+        "title": "Molina: Save Project Map as SVG"
+      },
+      {
+        "command": "molina.copyMermaid",
+        "title": "Molina: Copy Structure as Mermaid"
+      },
+      {
+        "command": "molina.takeSnapshot",
+        "title": "Molina: Take Structure Snapshot"
+      },
+      {
+        "command": "molina.resetTracking",
+        "title": "Molina: Reset Tracking For This Workspace"
+      }
     ],
     "configuration": {
       "title": "Molina",
@@ -34,9 +74,48 @@
           "type": "number",
           "default": 40,
           "description": "An insert at least this long that did not come from your clipboard is marked suspect."
+        },
+        "molina.explorerBadges": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a red ! or green check next to files in the Explorer."
         }
       }
-    }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "molina",
+          "title": "Molina",
+          "icon": "media/activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "molina": [
+        {
+          "type": "webview",
+          "id": "molina.dashboard",
+          "name": "Dashboard"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "molina.openDashboard",
+          "when": "view == molina.dashboard",
+          "group": "navigation"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "molina.openDashboard",
+        "key": "ctrl+alt+m",
+        "mac": "cmd+alt+m"
+      }
+    ]
   },
   "scripts": {
     "build": "tsc -p .",

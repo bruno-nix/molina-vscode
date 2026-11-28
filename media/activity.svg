@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#C5C5C5" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <!-- Molina activity bar icon: an open book with a check mark (one colour, VS Code recolours it) -->
+  <path d="M3 6.5 Q8 4.5 12 7 Q16 4.5 21 6.5 V18.5 Q16 16.5 12 19 Q8 16.5 3 18.5 Z"/>
+  <path d="M12 7 V19"/>
+  <path d="M14.5 12.2 L16.4 14 L19 10.6"/>
+</svg>
