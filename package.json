@@ -1,0 +1,52 @@
+{
+  "name": "molina-vscode",
+  "displayName": "Molina",
+  "description": "Shows which lines you typed (green) and which were pasted or inserted (red), and reports to the Molina study app.",
+  "version": "0.1.0",
+  "publisher": "bruno-nix",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Education", "Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "molina.showSummary", "title": "Molina: Show Summary" },
+      { "command": "molina.sendReport", "title": "Molina: Send Report Now" },
+      { "command": "molina.toggleHighlights", "title": "Molina: Toggle Highlights" },
+      { "command": "molina.resetTracking", "title": "Molina: Reset Tracking For This Workspace" }
+    ],
+    "configuration": {
+      "title": "Molina",
+      "properties": {
+        "molina.dataFolder": {
+          "type": "string",
+          "default": "",
+          "description": "Molina's data folder. Leave empty for ~/.local/share/molina"
+        },
+        "molina.highlights": {
+          "type": "boolean",
+          "default": true,
+          "description": "Colour typed lines green and pasted or inserted lines red."
+        },
+        "molina.largeInsertChars": {
+          "type": "number",
+          "default": 40,
+          "description": "An insert at least this long that did not come from your clipboard is marked suspect."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "tsc -p . && node --test out/",
+    "package": "tsc -p . && vsce package --allow-missing-repository --skip-license"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.0.0",
+    "typescript": "^5.4.0"
+  }
+}
