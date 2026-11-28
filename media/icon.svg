@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Molina app icon: one blue tile, an open book and a check mark. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="#3584e4"/>
+  <!-- open book -->
+  <path d="M28 40 Q46 34 64 42 Q82 34 100 40 V88 Q82 82 64 90 Q46 82 28 88 Z" fill="#ffffff"/>
+  <path d="M64 42 V90" stroke="#3584e4" stroke-width="3" fill="none"/>
+  <!-- check mark -->
+  <path d="M74 62 L83 71 L98 52" stroke="#3584e4" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>
