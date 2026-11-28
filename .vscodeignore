@@ -1,0 +1,8 @@
+src/**
+out/**/*.test.js
+out/**/*.map
+node_modules/**
+tsconfig.json
+.gitignore
+**/*.ts
+!media/icon.png
