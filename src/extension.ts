@@ -20,6 +20,10 @@ import {
   applyChange, classifyChange, countLines, markExternal, segmentsFromLines,
   typedPercent, DEFAULT_LARGE_INSERT, Mark, Segment, Totals,
 } from './origin';
+import { buildTree, countFiles, drift as diffFiles, treeToMermaid, treeToText } from './tree';
+import { ActivityEvent, buildStory, dayKey } from './story';
+import { treeSvg, FileStat } from './charts';
+import { Controller, Dashboard, DashboardData, FileRow } from './dashboard';
 
 /** What we remember about one open file. */
 interface Tracked {
@@ -41,6 +45,18 @@ let dirty = false;           // true when there is something new to report
 let commitMarkers = 0;       // AI markers found in recent git commits
 let statusBar: vscode.StatusBarItem;
 let refreshTimer: NodeJS.Timeout | undefined;
+
+// --- Extra things we record for the dashboard and the project story ---
+let workspaceFiles: string[] = [];                       // every file in the workspace
+let events: ActivityEvent[] = [];                        // created / saved / deleted ...
+let focusByFile: Record<string, number> = {};            // seconds per file
+let focusByDay: Record<string, number> = {};             // seconds per day
+let snapshot: { time: string; files: string[] } | null = null;
+let lastActivity = 0;                                    // last time you did something
+let dashboard: Dashboard;
+let extContext: vscode.ExtensionContext;
+let markProvider: MarkProvider;
+const lastSaveLogged = new Map<string, number>();       // avoids logging every save
 
 // Two decoration styles: the only colours the extension uses.
 const typedStyle = vscode.window.createTextEditorDecorationType({
@@ -114,6 +130,7 @@ function onChange(context: vscode.ExtensionContext, e: vscode.TextDocumentChange
 
   t.lastText = doc.getText();
   dirty = true;
+  lastActivity = Date.now();
   scheduleRefresh();
 }
 
@@ -123,6 +140,8 @@ function scheduleRefresh(): void {
   refreshTimer = setTimeout(() => {
     for (const editor of vscode.window.visibleTextEditors) paint(editor);
     updateStatusBar();
+    dashboard.push();
+    markProvider.refresh();
   }, 150);
 }
 
@@ -233,26 +252,365 @@ async function pollClipboard(): Promise<void> {
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// Explorer marks: a small badge next to files (red "!" or green check)
+// ---------------------------------------------------------------------------
+
+/** Adds badges to files in the Explorer. */
+class MarkProvider implements vscode.FileDecorationProvider {
+  private readonly emitter = new vscode.EventEmitter<vscode.Uri | vscode.Uri[] | undefined>();
+  readonly onDidChangeFileDecorations = this.emitter.event;
+
+  /** Tells VS Code to ask again for every badge. */
+  refresh(): void {
+    this.emitter.fire(undefined);
+  }
+
+  provideFileDecoration(uri: vscode.Uri): vscode.FileDecoration | undefined {
+    if (!vscode.workspace.getConfiguration('molina').get<boolean>('explorerBadges', true)) return undefined;
+    const key = relOfUri(uri);
+    const t = key ? tracked.get(key) : undefined;
+    if (!t) return undefined;
+    const c = countLines(t.marks, blankChecker(t.lastText));
+    const flagged = c.pasted + c.suspect;
+    if (flagged > 0) {
+      return new vscode.FileDecoration('!', `Molina: ${flagged} pasted or inserted lines`, new vscode.ThemeColor('charts.red'));
+    }
+    if (c.typed > 0) {
+      return new vscode.FileDecoration('✓', 'Molina: typed by you', new vscode.ThemeColor('charts.green'));
+    }
+    return undefined;
+  }
+}
+
+/** Path of a file relative to the workspace ("" if outside it or ignored). */
+function relOfUri(uri: vscode.Uri): string {
+  const folder = vscode.workspace.getWorkspaceFolder(uri);
+  if (!folder) return '';
+  const rel = path.relative(folder.uri.fsPath, uri.fsPath).split(path.sep);
+  if (rel.some((p) => IGNORED.includes(p))) return '';
+  return rel.join('/');
+}
+
+// ---------------------------------------------------------------------------
+// Recording what you do (for the dashboard and the project story)
+// ---------------------------------------------------------------------------
+
+/** Files we never list. */
+const EXCLUDE = '{**/node_modules/**,**/.git/**,**/target/**,**/out/**,**/dist/**,**/build/**,**/.venv/**,**/venv/**,**/__pycache__/**}';
+
+/** Files Molina creates itself should not appear in the story. */
+const OWN_FILES = ['PROJECT_STORY.md', 'project-map.svg'];
+
+/** Reads every file in the workspace. */
+async function refreshFileList(): Promise<void> {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  if (!folder) {
+    workspaceFiles = [];
+    return;
+  }
+  const uris = await vscode.workspace.findFiles('**/*', EXCLUDE, 3000);
+  workspaceFiles = uris.map((u) => relOfUri(u)).filter((p) => p !== '').sort();
+  // The first time we see a workspace, take a snapshot to compare against later.
+  if (!snapshot && workspaceFiles.length > 0) {
+    snapshot = { time: dayKey(Date.now()), files: [...workspaceFiles] };
+  }
+}
+
+/** Adds one event to the story (keeps the last 2000). */
+function logEvent(kind: ActivityEvent['kind'], file: string, to?: string): void {
+  if (file === '' || OWN_FILES.includes(path.basename(file))) return;
+  events.push({ t: Date.now(), kind, path: file, ...(to ? { to } : {}) });
+  if (events.length > 2000) events = events.slice(-2000);
+}
+
+/** Every 15 seconds: if you are really working, add 15 seconds to the clock. */
+function tickFocus(): void {
+  if (!vscode.window.state.focused) return;
+  if (Date.now() - lastActivity > 120_000) return; // idle for 2 minutes = not working
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || !isTrackable(editor.document)) return;
+  const key = relPath(editor.document);
+  focusByFile[key] = (focusByFile[key] ?? 0) + 15;
+  const day = dayKey(Date.now());
+  focusByDay[day] = (focusByDay[day] ?? 0) + 15;
+  scheduleRefresh();
+}
+
+/** Saves the recorded story data so it survives closing VS Code. */
+function saveState(): void {
+  void extContext.workspaceState.update('molina.events', events);
+  void extContext.workspaceState.update('molina.focusByFile', focusByFile);
+  void extContext.workspaceState.update('molina.focusByDay', focusByDay);
+  void extContext.workspaceState.update('molina.snapshot', snapshot);
+}
+
+// ---------------------------------------------------------------------------
+// Data for the dashboard
+// ---------------------------------------------------------------------------
+
+/** Collects every number the dashboard shows. */
+function getData(): DashboardData {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  const totals = allTotals();
+  const files: FileRow[] = [];
+  const folders = new Map<string, { typed: number; flagged: number }>();
+  const stats = new Map<string, FileStat>();
+
+  for (const [key, t] of tracked) {
+    const isBlank = blankChecker(t.lastText);
+    const c = countLines(t.marks, isBlank);
+    if (c.typed + c.pasted + c.suspect === 0) continue;
+
+    // Find the first red line, so a click can jump there.
+    let first = 0;
+    for (let i = 0; i < t.marks.length; i++) {
+      if ((t.marks[i] === 'pasted' || t.marks[i] === 'suspect') && !isBlank(i)) {
+        first = i + 1;
+        break;
+      }
+    }
+    files.push({ path: key, typed: c.typed, pasted: c.pasted, suspect: c.suspect, firstFlaggedLine: first });
+    stats.set(key, { typed: c.typed, flagged: c.pasted + c.suspect });
+
+    const top = key.includes('/') ? key.split('/')[0] : '.';
+    const f = folders.get(top) ?? { typed: 0, flagged: 0 };
+    f.typed += c.typed;
+    f.flagged += c.pasted + c.suspect;
+    folders.set(top, f);
+  }
+
+  // Minutes coded on each of the last 7 days.
+  const labels: string[] = [];
+  const minutes: number[] = [];
+  for (let i = 6; i >= 0; i--) {
+    const day = new Date(Date.now() - i * 86_400_000);
+    labels.push(day.toLocaleDateString('en-US', { weekday: 'short' }).slice(0, 2));
+    minutes.push(Math.round((focusByDay[dayKey(day.getTime())] ?? 0) / 60));
+  }
+
+  const cfg = vscode.workspace.getConfiguration('molina');
+  const days = new Set([...Object.keys(focusByDay), ...events.map((e) => dayKey(e.t))]);
+  return {
+    workspace: folder?.name ?? '',
+    hasWorkspace: folder !== undefined,
+    typed: totals.typed,
+    pasted: totals.pasted,
+    suspect: totals.suspect,
+    percentTyped: typedPercent(totals),
+    files,
+    folders: [...folders.entries()].map(([name, v]) => ({ name, ...v })).sort((a, b) => b.flagged - a.flagged),
+    untouchedFiles: Math.max(0, workspaceFiles.length - files.length),
+    commitMarkers,
+    week: { labels, minutes },
+    tree: buildTree(workspaceFiles, folder?.name ?? 'project'),
+    treeStats: stats,
+    fileCount: workspaceFiles.length,
+    drift: snapshot ? { since: snapshot.time, ...diffFiles(snapshot.files, workspaceFiles) } : null,
+    recentEvents: events.slice(-12).reverse(),
+    activeMinutesTotal: Math.round(Object.values(focusByDay).reduce((a, b) => a + b, 0) / 60),
+    daysWorked: days.size,
+    settings: {
+      highlights: highlightsOn,
+      explorerBadges: cfg.get<boolean>('explorerBadges', true),
+      largeInsertChars: cfg.get<number>('largeInsertChars', DEFAULT_LARGE_INSERT),
+      dataFolder: dataFolder(),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Actions (buttons in the dashboard and commands in Ctrl+Shift+P)
+// ---------------------------------------------------------------------------
+
+/** Opens a file and selects the given line. */
+async function openFile(relative: string, line: number): Promise<void> {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  if (!folder || relative === '') return;
+  const doc = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(folder.uri, relative));
+  const row = Math.max(0, Math.min(line - 1, doc.lineCount - 1));
+  const range = new vscode.Range(row, 0, row, doc.lineAt(row).text.length);
+  await vscode.window.showTextDocument(doc, { selection: range });
+}
+
+/** Writes PROJECT_STORY.md in the workspace root and opens it. */
+async function exportStory(): Promise<void> {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  if (!folder) return;
+  const tree = buildTree(workspaceFiles, folder.name);
+  const authorship = getData().files.map((f) => ({ path: f.path, typed: f.typed, pasted: f.pasted, suspect: f.suspect }));
+  const markdown = buildStory({
+    project: folder.name,
+    generated: new Date(),
+    events,
+    focusByFile,
+    focusByDay,
+    authorship,
+    treeText: treeToText(tree),
+    mermaid: treeToMermaid(tree),
+  });
+  const target = vscode.Uri.joinPath(folder.uri, 'PROJECT_STORY.md');
+  await vscode.workspace.fs.writeFile(target, Buffer.from(markdown, 'utf8'));
+  await vscode.window.showTextDocument(target);
+  vscode.window.showInformationMessage('Molina: PROJECT_STORY.md saved in your project folder.');
+}
+
+/** Turns the map's theme colours into real colours so the SVG works anywhere. */
+function standaloneSvg(svg: string): string {
+  const colours: Record<string, string> = {
+    '--ok-soft': '#dff3e3', '--bad-soft': '#fde0de', '--ok': '#2ea043', '--bad': '#f85149', '--muted': '#8b949e',
+  };
+  let out = svg;
+  for (const [name, value] of Object.entries(colours)) out = out.split(`var(${name})`).join(value);
+  out = out.split('currentColor').join('#24292f');
+  // White background so it is readable on any page.
+  return out.replace(/(<svg[^>]*>)/, '$1<rect width="100%" height="100%" fill="#ffffff"/>');
+}
+
+/** Saves the map as project-map.svg in the workspace root. */
+async function saveMapSvg(): Promise<void> {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  if (!folder) return;
+  const data = getData();
+  const svg = standaloneSvg(treeSvg(data.tree, data.treeStats));
+  const target = vscode.Uri.joinPath(folder.uri, 'project-map.svg');
+  await vscode.workspace.fs.writeFile(target, Buffer.from(svg, 'utf8'));
+  vscode.window.showInformationMessage('Molina: project-map.svg saved in your project folder.');
+}
+
+/** Copies the structure as Mermaid text (paste it into a README). */
+async function copyMermaid(): Promise<void> {
+  const tree = buildTree(workspaceFiles, vscode.workspace.workspaceFolders?.[0]?.name ?? 'project');
+  await vscode.env.clipboard.writeText('```mermaid\n' + treeToMermaid(tree) + '\n```');
+  vscode.window.showInformationMessage('Molina: Mermaid diagram copied. Paste it into your README.');
+}
+
+/** Remembers the current file list so later changes can be compared. */
+function takeSnapshot(): void {
+  snapshot = { time: dayKey(Date.now()), files: [...workspaceFiles] };
+  saveState();
+  scheduleRefresh();
+  vscode.window.showInformationMessage('Molina: snapshot saved. New and removed files will be listed from now on.');
+}
+
+/** Turns the editor colours on or off. */
+function toggleHighlights(): void {
+  const next = !highlightsOn;
+  // Saving the setting triggers onDidChangeConfiguration, which updates everything.
+  void vscode.workspace.getConfiguration('molina').update('highlights', next, vscode.ConfigurationTarget.Global);
+}
+
+/** Handles every message that comes from the dashboard buttons. */
+async function handleMessage(m: { type: string; [key: string]: unknown }): Promise<void> {
+  const cfg = vscode.workspace.getConfiguration('molina');
+  switch (m.type) {
+    case 'openFile': return openFile(String(m.path ?? ''), Number(m.line ?? 1));
+    case 'sendReport': {
+      const file = writeReport(extContext);
+      if (file) vscode.window.showInformationMessage(`Molina: report sent to ${file}`);
+      return;
+    }
+    case 'toggleHighlights': return toggleHighlights();
+    case 'resetTracking': return void vscode.commands.executeCommand('molina.resetTracking');
+    case 'exportStory': return exportStory();
+    case 'copyMermaid': return copyMermaid();
+    case 'saveSvg': return saveMapSvg();
+    case 'snapshot': return takeSnapshot();
+    case 'openPanel': return dashboard.openPanel();
+    case 'openSettings': return void vscode.commands.executeCommand('workbench.action.openSettings', 'molina');
+    case 'refresh':
+      await refreshFileList();
+      scheduleRefresh();
+      return;
+    case 'setSetting':
+      await cfg.update(String(m.key), m.value, vscode.ConfigurationTarget.Global);
+      return;
+    case 'chooseFolder': {
+      const picked = await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false, canSelectMany: false });
+      if (picked?.[0]) await cfg.update('dataFolder', picked[0].fsPath, vscode.ConfigurationTarget.Global);
+      return;
+    }
+    case 'resetFolder':
+      await cfg.update('dataFolder', '', vscode.ConfigurationTarget.Global);
+      return;
+  }
+}
+
 /** Runs once when VS Code starts the extension. */
 export function activate(context: vscode.ExtensionContext): void {
-  highlightsOn = vscode.workspace.getConfiguration('molina').get<boolean>('highlights', true);
+  extContext = context;
+  const config = () => vscode.workspace.getConfiguration('molina');
+  highlightsOn = config().get<boolean>('highlights', true);
 
+  // Load what we recorded last time.
+  events = context.workspaceState.get<ActivityEvent[]>('molina.events', []);
+  focusByFile = context.workspaceState.get<Record<string, number>>('molina.focusByFile', {});
+  focusByDay = context.workspaceState.get<Record<string, number>>('molina.focusByDay', {});
+  snapshot = context.workspaceState.get<{ time: string; files: string[] } | null>('molina.snapshot', null);
+
+  // The dashboard screen (side bar and big view) and the Explorer badges.
+  dashboard = new Dashboard({ getData, handle: (m) => void handleMessage(m) });
+  markProvider = new MarkProvider();
+
+  // Status bar: click it to open the Molina side bar.
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
-  statusBar.command = 'molina.showSummary';
+  statusBar.command = 'workbench.view.extension.molina';
   context.subscriptions.push(statusBar);
 
   // Start tracking files that are already open.
   for (const doc of vscode.workspace.textDocuments) if (isTrackable(doc)) getTracked(context, doc);
 
+  // Watch the file system so the map and the story stay current.
+  const watcher = vscode.workspace.createFileSystemWatcher('**/*');
+  const fileChanged = (kind: 'created' | 'deleted') => (uri: vscode.Uri) => {
+    const rel = relOfUri(uri);
+    if (rel === '') return;
+    logEvent(kind, rel);
+    void refreshFileList().then(scheduleRefresh);
+  };
+
   context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(Dashboard.viewType, dashboard),
+    vscode.window.registerFileDecorationProvider(markProvider),
+    watcher,
+    watcher.onDidCreate(fileChanged('created')),
+    watcher.onDidDelete(fileChanged('deleted')),
+    vscode.workspace.onDidRenameFiles((e) => {
+      e.files.forEach((f) => logEvent('renamed', relOfUri(f.oldUri), relOfUri(f.newUri)));
+    }),
     vscode.workspace.onDidChangeTextDocument((e) => onChange(context, e)),
     vscode.workspace.onDidOpenTextDocument((doc) => { if (isTrackable(doc)) getTracked(context, doc); }),
-    vscode.workspace.onDidSaveTextDocument(() => { if (dirty) writeReport(context); }),
+    vscode.workspace.onDidSaveTextDocument((doc) => {
+      if (isTrackable(doc)) {
+        const rel = relPath(doc);
+        // Log a save at most once every 10 minutes per file.
+        if (Date.now() - (lastSaveLogged.get(rel) ?? 0) > 600_000) {
+          lastSaveLogged.set(rel, Date.now());
+          logEvent('saved', rel);
+        }
+      }
+      lastActivity = Date.now();
+      if (dirty) writeReport(context);
+      saveState();
+    }),
     vscode.window.onDidChangeVisibleTextEditors(() => scheduleRefresh()),
     vscode.window.onDidChangeActiveTextEditor(() => scheduleRefresh()),
+    vscode.window.onDidChangeTextEditorSelection(() => { lastActivity = Date.now(); }),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('molina')) {
+        highlightsOn = config().get<boolean>('highlights', true);
+        scheduleRefresh();
+      }
+    }),
   );
 
   context.subscriptions.push(
+    vscode.commands.registerCommand('molina.openDashboard', () => dashboard.openPanel()),
+    vscode.commands.registerCommand('molina.exportStory', () => exportStory()),
+    vscode.commands.registerCommand('molina.saveMapSvg', () => saveMapSvg()),
+    vscode.commands.registerCommand('molina.copyMermaid', () => copyMermaid()),
+    vscode.commands.registerCommand('molina.takeSnapshot', () => takeSnapshot()),
     vscode.commands.registerCommand('molina.showSummary', () => {
       const t = allTotals();
       vscode.window.showInformationMessage(
@@ -264,11 +622,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const file = writeReport(context);
       if (file) vscode.window.showInformationMessage(`Molina: report sent to ${file}`);
     }),
-    vscode.commands.registerCommand('molina.toggleHighlights', () => {
-      highlightsOn = !highlightsOn;
-      scheduleRefresh();
-      vscode.window.showInformationMessage(`Molina highlights ${highlightsOn ? 'on' : 'off'}`);
-    }),
+    vscode.commands.registerCommand('molina.toggleHighlights', () => toggleHighlights()),
     vscode.commands.registerCommand('molina.resetTracking', async () => {
       const yes = await vscode.window.showWarningMessage('Forget all line marks for this workspace?', { modal: true }, 'Reset');
       if (yes !== 'Reset') return;
@@ -280,17 +634,22 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
   );
 
-  // Background jobs: clipboard every 500 ms, report every 30 s, commits every 5 min.
+  // Background jobs: clipboard every 0.5 s, work timer every 15 s,
+  // report and saved state every 30 s, git commits every 5 min.
   const clipboardTimer = setInterval(() => void pollClipboard(), 500);
-  const reportTimer = setInterval(() => { if (dirty) writeReport(context); }, 30_000);
+  const focusTimer = setInterval(tickFocus, 15_000);
+  const reportTimer = setInterval(() => { if (dirty) writeReport(context); saveState(); }, 30_000);
   const commitTimer = setInterval(scanCommits, 300_000);
-  context.subscriptions.push({ dispose: () => { clearInterval(clipboardTimer); clearInterval(reportTimer); clearInterval(commitTimer); } });
+  context.subscriptions.push({
+    dispose: () => { clearInterval(clipboardTimer); clearInterval(focusTimer); clearInterval(reportTimer); clearInterval(commitTimer); },
+  });
 
   scanCommits();
+  void refreshFileList().then(scheduleRefresh);
   scheduleRefresh();
 }
 
-/** Runs when VS Code closes: send the last report. */
+/** Runs when VS Code closes: save what we recorded. */
 export function deactivate(): void {
-  // Nothing to do here: reports are written on save and every 30 seconds.
+  saveState();
 }
