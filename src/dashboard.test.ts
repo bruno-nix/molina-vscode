@@ -1,0 +1,71 @@
+/**
+ * dashboard.test.ts - checks the HTML the dashboard builds.
+ * (vscode itself is not available in tests, so we only test renderBody/shell.)
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import Module from 'node:module';
+
+// The dashboard file imports 'vscode', which only exists inside VS Code.
+// Give the test a tiny fake so the import works.
+const originalLoad = (Module as any)._load;
+(Module as any)._load = function (request: string, ...rest: unknown[]) {
+  if (request === 'vscode') return {};
+  return originalLoad.call(this, request, ...rest);
+};
+
+import type { DashboardData } from './dashboard';
+import { buildTree } from './tree';
+
+const { renderBody, shell } = require('./dashboard') as typeof import('./dashboard');
+
+function sample(): DashboardData {
+  return {
+    workspace: 'demo', hasWorkspace: true, typed: 30, pasted: 5, suspect: 5, percentTyped: 75,
+    files: [
+      { path: 'a.py', typed: 20, pasted: 0, suspect: 0, firstFlaggedLine: 0 },
+      { path: 'b <x>.py', typed: 10, pasted: 5, suspect: 5, firstFlaggedLine: 12 },
+    ],
+    folders: [{ name: '.', typed: 30, flagged: 10 }],
+    untouchedFiles: 2, commitMarkers: 1,
+    week: { labels: ['M', 'T', 'W', 'T', 'F', 'S', 'S'], minutes: [0, 10, 20, 0, 5, 0, 0] },
+    tree: buildTree(['a.py', 'b <x>.py'], 'demo'), treeStats: new Map(), fileCount: 2,
+    drift: { since: '2026-11-28', added: ['c.py'], removed: [] },
+    recentEvents: [{ t: Date.now(), kind: 'created', path: 'a.py' }],
+    activeMinutesTotal: 95, daysWorked: 2,
+    settings: { highlights: true, explorerBadges: true, largeInsertChars: 40, dataFolder: '/home/me/.local/share/molina' },
+  };
+}
+
+test('renders all five pages', () => {
+  const html = renderBody(sample());
+  for (const id of ['overview', 'files', 'map', 'story', 'settings']) assert.ok(html.includes(`data-page="${id}"`), id);
+});
+
+test('files page escapes names and links to the first red line', () => {
+  const html = renderBody(sample());
+  assert.ok(html.includes('b &lt;x&gt;.py'));
+  assert.ok(html.includes('data-line="12"'));
+});
+
+test('overview shows numbers and actions', () => {
+  const html = renderBody(sample());
+  assert.ok(html.includes('<b>30</b> typed by you'));
+  assert.ok(html.includes('data-action="sendReport"'));
+  assert.ok(html.includes('mention an AI tool'));
+});
+
+test('story page shows active time', () => {
+  assert.ok(renderBody(sample()).includes('1h 35m'));
+});
+
+test('no workspace shows a hint', () => {
+  const html = renderBody({ ...sample(), hasWorkspace: false });
+  assert.ok(html.includes('Open a folder'));
+});
+
+test('shell has a strict content security policy and a tab bar', () => {
+  const html = shell('abc123', 'vscode-resource:');
+  assert.ok(html.includes("script-src 'nonce-abc123'"));
+  assert.ok(html.includes('data-tab="settings"'));
+});
