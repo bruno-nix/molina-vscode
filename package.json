@@ -2,7 +2,7 @@
   "name": "molina-vscode",
   "displayName": "Molina",
   "description": "A dashboard in VS Code that shows which lines you typed (green) and which were pasted or inserted (red), maps your project, tells the story of how you built it, and reports to the Molina study app.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "bruno-nix",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -55,6 +55,22 @@
       {
         "command": "molina.resetTracking",
         "title": "Molina: Reset Tracking For This Workspace"
+      },
+      {
+        "command": "molina.refreshCalendars",
+        "title": "Molina: Refresh Calendars"
+      },
+      {
+        "command": "molina.openApp",
+        "title": "Molina: Open Molina App"
+      },
+      {
+        "command": "molina.setup",
+        "title": "Molina: Welcome and Setup"
+      },
+      {
+        "command": "molina.help",
+        "title": "Molina: Help"
       }
     ],
     "configuration": {
@@ -63,7 +79,7 @@
         "molina.dataFolder": {
           "type": "string",
           "default": "",
-          "description": "Molina's data folder. Leave empty for ~/.local/share/molina"
+          "description": "Molina's data folder. Leave empty to use the folder chosen in the Molina app (found in ~/.config/molina/config), or ~/.local/share/molina."
         },
         "molina.highlights": {
           "type": "boolean",
@@ -79,6 +95,21 @@
           "type": "boolean",
           "default": true,
           "description": "Show a red ! or green check next to files in the Explorer."
+        },
+        "molina.appCommand": {
+          "type": "string",
+          "default": "molina",
+          "description": "Command that starts the Molina desktop app (for Flatpak: flatpak run io.github.brunonix.Molina)."
+        },
+        "molina.watchClipboard": {
+          "type": "boolean",
+          "default": true,
+          "description": "Compare pasted text with your clipboard to tell pastes from typing. Nothing is saved or sent."
+        },
+        "molina.scanCommits": {
+          "type": "boolean",
+          "default": true,
+          "description": "Look for AI co-author markers in recent git commit messages."
         }
       }
     },
