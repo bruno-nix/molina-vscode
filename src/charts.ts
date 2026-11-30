@@ -155,3 +155,21 @@ export function treeSvg(root: TreeNode, stats: Map<string, FileStat>, maxNodes =
   const height = Math.max(row, 1) * ROW + 12;
   return `<svg viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="Project map">${edges.join('')}${boxes.join('')}</svg>`;
 }
+
+/**
+ * Capsule bars for the last days (rounded bars like the design reference).
+ * `values` are minutes; the last bar is "today" and is drawn darker.
+ */
+export function capsuleBars(values: number[], labels: string[]): string {
+  const max = Math.max(1, ...values);
+  const bars = values
+    .map((v, i) => {
+      const height = v === 0 ? 0 : Math.max(14, Math.round((v / max) * 100));
+      const today = i === values.length - 1 ? ' today' : '';
+      return `<div class="cap-col" title="${esc(labels[i])}: ${v} min">
+        <div class="cap-track"><div class="cap-fill${today}" style="height:${height}%"></div></div>
+        <span>${esc(labels[i])}</span></div>`;
+    })
+    .join('');
+  return `<div class="caps">${bars}</div>`;
+}
