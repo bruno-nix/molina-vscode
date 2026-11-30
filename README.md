@@ -8,20 +8,38 @@ and which were pasted or inserted.
 - A **Molina icon** in the Activity Bar (left side) opens the dashboard.
 - Files get a small badge in the Explorer: red `!` or green check.
 
+## First time: setup
+
+After installing, the Molina side bar opens by itself with a short setup. Nothing is decided for you:
+
+1. **Data folder**: where the Molina app keeps its data (empty = found automatically from the app's own choice).
+2. **What to show**: green/red line colours, Explorer marks.
+3. **Privacy**: compare pastes with your clipboard (needed to tell paste from typing, never saved or sent) and look for AI markers in git commits.
+4. **Calendar** (optional): paste the ICS link of your Google or Outlook calendar.
+
+Run it again any time: Ctrl+Shift+P, then **Molina: Welcome and Setup**.
+
 ## The dashboard
 
-Click the Molina icon on the left. It works like a small phone app, with tabs at the bottom:
+Click the Molina icon on the left. It works like a small phone app, with a tab bar at the bottom:
 
 | Tab | What you see |
 | --- | --- |
-| **Overview** | A ring with the % you typed, coding time for the last 7 days, bars per folder, buttons for the main actions |
-| **Files** | Every file with a green/red bar. Click one to open it at the first red line. "Only files with red lines" filter |
-| **Map** | Your project as a picture: folders and files, coloured green or red. Click a file to open it. Copy as Mermaid, save as SVG, take a snapshot to see what changed |
-| **Story** | Days worked, active time and recent activity. One button writes `PROJECT_STORY.md` |
-| **Settings** | Colours on or off, Explorer badges, detection threshold, Molina folder, reset |
+| **Home** | A ring with the % you typed, what the Molina app shares (streak, minutes, projects), coding time for 7 days as capsule bars, what is coming up, folders |
+| **Files** | Every file with a green/red bar. Click one to open it at the first red line |
+| **Map** | Your project as a clickable picture, coloured green or red. Copy as Mermaid, save as SVG, snapshots |
+| **Plan** | A calendar: a week of columns when the panel is wide, coloured day cards when it is narrow. Add your own events, link Google/Outlook calendars (ICS link). Also shows tasks from the Molina app |
+| **Story** | Days worked, active time, recent activity, and the `PROJECT_STORY.md` export |
+| **Settings** | Colours, Explorer badges, privacy switches, data folder, the command that starts the app |
+| **Help** | What every command does, with a Run button for each |
 
-Press **Ctrl+Alt+M** (or the button in the view title) for a big version in an editor tab.
-Everything is also in **Ctrl+Shift+P**: type "Molina".
+Press **Ctrl+Alt+M** for a big version in an editor tab. Everything is also in **Ctrl+Shift+P**: type "Molina".
+
+## Talking to the Molina app
+
+- The extension sends reports to the app (typed vs pasted lines per file).
+- The app shares a summary (streak, minutes today, upcoming events) in `state.json`, shown on Home and Plan.
+- **Open Molina app** starts the app. The start command is a setting (`molina.appCommand`); for Flatpak use `flatpak run io.github.brunonix.Molina`.
 
 ## Project map and story (ideas from OpenFlowKit)
 
@@ -38,7 +56,7 @@ Molina borrows those ideas for your own project:
 ## Install
 
 ```bash
-code --install-extension molina-vscode-0.2.0.vsix
+code --install-extension molina-vscode-0.3.0.vsix
 ```
 
 Then open your `molina-practice` folder in VS Code and write code as usual.
@@ -65,13 +83,20 @@ The story data (file names, times) stays in VS Code's workspace storage on your 
 | Molina: Save Project Map as SVG | Writes `project-map.svg` |
 | Molina: Copy Structure as Mermaid | Copies a Mermaid diagram |
 | Molina: Take Structure Snapshot | Remembers the file list |
+| Molina: Refresh Calendars | Downloads linked calendars again |
+| Molina: Open Molina App | Starts the app |
+| Molina: Welcome and Setup | First-time setup again |
+| Molina: Help | Opens the Help tab |
 | Molina: Reset Tracking For This Workspace | Forgets all marks |
 
 ## Settings
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `molina.dataFolder` | empty | Molina data folder (empty = `~/.local/share/molina`) |
+| `molina.dataFolder` | empty | Molina data folder (empty = the app's choice from `~/.config/molina/config`, else `~/.local/share/molina`) |
+| `molina.appCommand` | `molina` | Command that starts the Molina app |
+| `molina.watchClipboard` | true | Compare pastes with your clipboard (never saved or sent) |
+| `molina.scanCommits` | true | Look for AI markers in recent git commits |
 | `molina.highlights` | true | Show green and red lines |
 | `molina.explorerBadges` | true | Show `!` and check marks in the Explorer |
 | `molina.largeInsertChars` | 40 | Inserts this long that are not from your clipboard are marked suspect |
@@ -99,16 +124,18 @@ Use it to keep yourself honest and to show your work, not to accuse anyone.
 ```bash
 npm install
 npm test            # compile and run the tests
-npm run package     # builds molina-vscode-0.2.0.vsix
+npm run package     # builds molina-vscode-0.3.0.vsix
 ```
 
 Read the files in this order:
 1. `src/origin.ts` - the rules (typed, pasted, suspect). No VS Code code.
 2. `src/tree.ts` - folder tree, text and Mermaid, drift.
 3. `src/story.ts` - writes the project story.
-4. `src/charts.ts` - donut, bars and the project map (SVG).
-5. `src/dashboard.ts` - the screen.
-6. `src/extension.ts` - connects everything to VS Code.
+4. `src/dates.ts`, `src/ics.ts`, `src/calendar.ts` - calendar maths, the .ics reader, event merging.
+5. `src/charts.ts`, `src/calview.ts`, `src/icons.ts` - charts, calendar HTML, line icons.
+6. `src/dashboard.ts` - the screen.
+7. `src/appconfig.ts` - finding the app's data folder and reading `state.json`.
+8. `src/extension.ts` - connects everything to VS Code.
 
 ## License
 
