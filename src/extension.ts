@@ -15,7 +15,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import {
   applyChange, classifyChange, countLines, markExternal, segmentsFromLines,
   typedPercent, DEFAULT_LARGE_INSERT, Mark, Segment, Totals,
@@ -24,6 +24,10 @@ import { buildTree, countFiles, drift as diffFiles, treeToMermaid, treeToText } 
 import { ActivityEvent, buildStory, dayKey } from './story';
 import { treeSvg, FileStat } from './charts';
 import { Controller, Dashboard, DashboardData, FileRow } from './dashboard';
+import { between, CalEvent, expandIcs, fromApp, fromLocal, LocalEvent } from './calendar';
+import { parseIcs } from './ics';
+import { addDays, isDate, isTime, todayLocal } from './dates';
+import { readAppState, resolveDataFolder } from './appconfig';
 
 /** What we remember about one open file. */
 interface Tracked {
@@ -57,6 +61,14 @@ let dashboard: Dashboard;
 let extContext: vscode.ExtensionContext;
 let markProvider: MarkProvider;
 const lastSaveLogged = new Map<string, number>();       // avoids logging every save
+
+// --- Calendar, setup and app link ---
+let localEvents: LocalEvent[] = [];                      // events you added here
+let linkedCalendars: { id: string; name: string; url: string }[] = [];
+const calendarCache = new Map<string, CalEvent[]>();     // events read from each linked calendar
+let calendarStatus = '';
+let calendarWeeks = 0;                                   // how many weeks the calendar is moved from today
+let setupDone = true;                                    // false until the first-run setup is finished
 
 // Two decoration styles: the only colours the extension uses.
 const typedStyle = vscode.window.createTextEditorDecorationType({
@@ -196,8 +208,8 @@ function updateStatusBar(): void {
 
 /** Where Molina keeps its data. */
 function dataFolder(): string {
-  const custom = vscode.workspace.getConfiguration('molina').get<string>('dataFolder', '').trim();
-  return custom !== '' ? custom : path.join(os.homedir(), '.local', 'share', 'molina');
+  // Your setting wins; otherwise the folder the Molina app chose; otherwise the default.
+  return resolveDataFolder(vscode.workspace.getConfiguration('molina').get<string>('dataFolder', ''));
 }
 
 /** Writes the report into Molina's inbox. */
@@ -232,7 +244,7 @@ function writeReport(context: vscode.ExtensionContext): string | undefined {
 /** Looks for AI "co-author" markers in the last git commits. */
 function scanCommits(): void {
   const folder = vscode.workspace.workspaceFolders?.[0];
-  if (!folder) return;
+  if (!folder || !vscode.workspace.getConfiguration('molina').get<boolean>('scanCommits', true)) return;
   execFile('git', ['log', '-n', '30', '--format=%B'], { cwd: folder.uri.fsPath }, (err, stdout) => {
     if (err) return;
     const matches = stdout.match(/co-authored-by:.*(claude|copilot|cursor|chatgpt|gemini)|generated with/gi);
@@ -242,6 +254,7 @@ function scanCommits(): void {
 
 /** Keeps a short list of recently copied text. */
 async function pollClipboard(): Promise<void> {
+  if (!vscode.workspace.getConfiguration('molina').get<boolean>('watchClipboard', true)) return;
   try {
     const text = await vscode.env.clipboard.readText();
     if (text && !recentClipboard.includes(text)) {
@@ -391,6 +404,9 @@ function getData(): DashboardData {
   }
 
   const cfg = vscode.workspace.getConfiguration('molina');
+  const today = todayLocal();
+  const anchor = addDays(today, calendarWeeks * 7);
+  const app = readAppState(dataFolder());
   const days = new Set([...Object.keys(focusByDay), ...events.map((e) => dayKey(e.t))]);
   return {
     workspace: folder?.name ?? '',
@@ -415,8 +431,19 @@ function getData(): DashboardData {
       highlights: highlightsOn,
       explorerBadges: cfg.get<boolean>('explorerBadges', true),
       largeInsertChars: cfg.get<number>('largeInsertChars', DEFAULT_LARGE_INSERT),
-      dataFolder: dataFolder(),
+      dataFolder: cfg.get<string>('dataFolder', ''),
+      resolvedFolder: dataFolder(),
+      appCommand: cfg.get<string>('appCommand', 'molina'),
+      watchClipboard: cfg.get<boolean>('watchClipboard', true),
+      scanCommits: cfg.get<boolean>('scanCommits', true),
     },
+    setupDone,
+    app,
+    calendarAnchor: anchor,
+    today,
+    events: between(allEvents(app), addDays(anchor, -7), addDays(anchor, 28)),
+    calendars: linkedCalendars.map((c) => ({ ...c, count: calendarCache.get(c.id)?.length ?? 0 })),
+    calendarStatus,
   };
 }
 
@@ -501,6 +528,123 @@ function toggleHighlights(): void {
   void vscode.workspace.getConfiguration('molina').update('highlights', next, vscode.ConfigurationTarget.Global);
 }
 
+
+// ---------------------------------------------------------------------------
+// Calendar, Molina app link and first-run setup
+// ---------------------------------------------------------------------------
+
+/** A short random id for your own events and calendars. */
+function newId(): string {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+/** Every event from every source (duplicates removed). */
+function allEvents(app: ReturnType<typeof readAppState>): CalEvent[] {
+  const list: CalEvent[] = [...fromLocal(localEvents), ...[...calendarCache.values()].flat(), ...(app ? fromApp(app.upcoming) : [])];
+  const seen = new Set<string>();
+  return list.filter((e) => {
+    const key = `${e.day}|${e.start}|${e.title}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/** Saves your events and linked calendars. */
+function saveCalendarState(): void {
+  void extContext.globalState.update('molina.localEvents', localEvents);
+  void extContext.globalState.update('molina.calendars', linkedCalendars);
+}
+
+/** Downloads one linked calendar and keeps its events in memory. */
+async function syncCalendar(cal: { id: string; name: string; url: string }): Promise<string> {
+  try {
+    const url = cal.url.trim().replace(/^webcal:\/\//i, 'https://');
+    if (!/^https?:\/\//i.test(url)) return `${cal.name}: the link must start with https:// or webcal://`;
+    const response = await fetch(url);
+    if (!response.ok) return `${cal.name}: could not download (${response.status}).`;
+    const text = await response.text();
+    if (!text.includes('BEGIN:VCALENDAR')) return `${cal.name}: that link did not return a calendar file.`;
+    const events = expandIcs(parseIcs(text), todayLocal());
+    calendarCache.set(cal.id, events);
+    return `${cal.name}: ${events.length} events.`;
+  } catch (err) {
+    return `${cal.name}: ${String(err)}`;
+  }
+}
+
+/** Downloads every linked calendar. */
+async function syncCalendars(): Promise<void> {
+  if (linkedCalendars.length === 0) {
+    calendarStatus = 'No calendars linked yet.';
+  } else {
+    calendarStatus = 'Syncing...';
+    scheduleRefresh();
+    const results = await Promise.all(linkedCalendars.map(syncCalendar));
+    calendarStatus = results.join(' ');
+  }
+  scheduleRefresh();
+}
+
+/** Starts the Molina desktop app. */
+function openApp(): void {
+  const command = vscode.workspace.getConfiguration('molina').get<string>('appCommand', 'molina').trim() || 'molina';
+  const child = spawn(command, { shell: true, detached: true, stdio: 'ignore' });
+  child.on('error', () => {
+    vscode.window.showWarningMessage('Molina: could not start the app. Set the start command in the Molina settings (for Flatpak: flatpak run io.github.brunonix.Molina).');
+  });
+  child.unref();
+}
+
+/** Adds an event you typed in the Plan page. */
+function addEvent(fields: Record<string, unknown> | undefined): void {
+  const title = String(fields?.title ?? '').trim();
+  const day = String(fields?.day ?? '').trim();
+  const start = String(fields?.start ?? '').trim();
+  const end = String(fields?.end ?? '').trim();
+  if (title === '') return void vscode.window.showWarningMessage('Molina: please type a title.');
+  if (!isDate(day)) return void vscode.window.showWarningMessage('Molina: the date must look like 2026-12-31.');
+  if (!isTime(start) || !isTime(end)) return void vscode.window.showWarningMessage('Molina: times must look like 09:30.');
+  localEvents.push({ id: newId(), title, day, start, end });
+  saveCalendarState();
+  scheduleRefresh();
+}
+
+/** Links a calendar by its ICS link. */
+async function addCalendar(fields: Record<string, unknown> | undefined): Promise<void> {
+  const url = String(fields?.url ?? '').trim();
+  if (url === '') return void vscode.window.showWarningMessage('Molina: paste an ICS link first.');
+  const name = String(fields?.name ?? '').trim() || 'My calendar';
+  const cal = { id: newId(), name, url };
+  linkedCalendars.push(cal);
+  saveCalendarState();
+  calendarStatus = await syncCalendar(cal);
+  scheduleRefresh();
+}
+
+/** Applies the first-run setup form. */
+async function finishSetup(fields: Record<string, unknown> | undefined): Promise<void> {
+  const cfg = vscode.workspace.getConfiguration('molina');
+  const target = vscode.ConfigurationTarget.Global;
+  if (fields) {
+    await cfg.update('dataFolder', String(fields.dataFolder ?? '').trim(), target);
+    for (const key of ['highlights', 'explorerBadges', 'watchClipboard', 'scanCommits']) {
+      if (typeof fields[key] === 'boolean') await cfg.update(key, fields[key], target);
+    }
+    if (String(fields.url ?? '').trim() !== '') await addCalendar(fields);
+  }
+  setupDone = true;
+  await extContext.globalState.update('molina.setupDone', true);
+  scheduleRefresh();
+  vscode.window.showInformationMessage('Molina is ready. Start coding, and open the Molina icon any time.');
+}
+
+/** Shows the Molina side bar, optionally on a given tab. */
+async function showDashboard(tab?: string): Promise<void> {
+  await vscode.commands.executeCommand('workbench.view.extension.molina');
+  if (tab) dashboard.goto(tab);
+}
+
 /** Handles every message that comes from the dashboard buttons. */
 async function handleMessage(m: { type: string; [key: string]: unknown }): Promise<void> {
   const cfg = vscode.workspace.getConfiguration('molina');
@@ -534,6 +678,28 @@ async function handleMessage(m: { type: string; [key: string]: unknown }): Promi
     case 'resetFolder':
       await cfg.update('dataFolder', '', vscode.ConfigurationTarget.Global);
       return;
+    case 'calPrev': calendarWeeks -= 1; return scheduleRefresh();
+    case 'calNext': calendarWeeks += 1; return scheduleRefresh();
+    case 'calToday': calendarWeeks = 0; return scheduleRefresh();
+    case 'addEvent': return addEvent(m.fields as Record<string, unknown> | undefined);
+    case 'deleteEvent':
+      localEvents = localEvents.filter((e) => e.id !== String(m.id ?? ''));
+      saveCalendarState();
+      return scheduleRefresh();
+    case 'addCalendar': return addCalendar(m.fields as Record<string, unknown> | undefined);
+    case 'removeCalendar':
+      linkedCalendars = linkedCalendars.filter((c) => c.id !== String(m.id ?? ''));
+      calendarCache.delete(String(m.id ?? ''));
+      saveCalendarState();
+      return scheduleRefresh();
+    case 'syncCalendars': return syncCalendars();
+    case 'openApp': return openApp();
+    case 'finishSetup': return finishSetup(m.fields as Record<string, unknown> | undefined);
+    case 'runSetup':
+      setupDone = false;
+      await extContext.globalState.update('molina.setupDone', false);
+      return scheduleRefresh();
+    case 'runCommand': return void vscode.commands.executeCommand(String(m.command ?? ''));
   }
 }
 
@@ -548,6 +714,9 @@ export function activate(context: vscode.ExtensionContext): void {
   focusByFile = context.workspaceState.get<Record<string, number>>('molina.focusByFile', {});
   focusByDay = context.workspaceState.get<Record<string, number>>('molina.focusByDay', {});
   snapshot = context.workspaceState.get<{ time: string; files: string[] } | null>('molina.snapshot', null);
+  localEvents = context.globalState.get<LocalEvent[]>('molina.localEvents', []);
+  linkedCalendars = context.globalState.get<{ id: string; name: string; url: string }[]>('molina.calendars', []);
+  setupDone = context.globalState.get<boolean>('molina.setupDone', false);
 
   // The dashboard screen (side bar and big view) and the Explorer badges.
   dashboard = new Dashboard({ getData, handle: (m) => void handleMessage(m) });
@@ -607,6 +776,15 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.commands.registerCommand('molina.openDashboard', () => dashboard.openPanel()),
+    vscode.commands.registerCommand('molina.refreshCalendars', () => syncCalendars()),
+    vscode.commands.registerCommand('molina.openApp', () => openApp()),
+    vscode.commands.registerCommand('molina.setup', async () => {
+      setupDone = false;
+      await context.globalState.update('molina.setupDone', false);
+      scheduleRefresh();
+      await showDashboard();
+    }),
+    vscode.commands.registerCommand('molina.help', () => showDashboard('help')),
     vscode.commands.registerCommand('molina.exportStory', () => exportStory()),
     vscode.commands.registerCommand('molina.saveMapSvg', () => saveMapSvg()),
     vscode.commands.registerCommand('molina.copyMermaid', () => copyMermaid()),
@@ -643,6 +821,18 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push({
     dispose: () => { clearInterval(clipboardTimer); clearInterval(focusTimer); clearInterval(reportTimer); clearInterval(commitTimer); },
   });
+
+  const calendarTimer = setInterval(() => void syncCalendars(), 1_800_000);
+  context.subscriptions.push({ dispose: () => clearInterval(calendarTimer) });
+  void syncCalendars();
+
+  // First install: open the Molina side bar so the user can set things up.
+  if (!setupDone) {
+    setTimeout(() => void showDashboard(), 1500);
+    void vscode.window.showInformationMessage('Welcome to Molina! Finish the quick setup in the Molina side bar.', 'Open setup').then((choice) => {
+      if (choice) void showDashboard();
+    });
+  }
 
   scanCommits();
   void refreshFileList().then(scheduleRefresh);
