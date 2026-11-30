@@ -33,13 +33,16 @@ function sample(): DashboardData {
     drift: { since: '2026-11-28', added: ['c.py'], removed: [] },
     recentEvents: [{ t: Date.now(), kind: 'created', path: 'a.py' }],
     activeMinutesTotal: 95, daysWorked: 2,
-    settings: { highlights: true, explorerBadges: true, largeInsertChars: 40, dataFolder: '/home/me/.local/share/molina' },
+    settings: { highlights: true, explorerBadges: true, largeInsertChars: 40, dataFolder: '', resolvedFolder: '/home/me/.local/share/molina', appCommand: 'molina', watchClipboard: true, scanCommits: true },
+    setupDone: true, app: null, calendarAnchor: '2026-11-30', today: '2026-11-30',
+    events: [{ title: 'Rust class', day: '2026-12-01', start: '09:00', end: '', kind: 'imported', id: '' }],
+    calendars: [{ id: 'c1', name: 'School', url: 'https://x/a.ics', count: 3 }], calendarStatus: 'School: 3 events.',
   };
 }
 
-test('renders all five pages', () => {
+test('renders all seven pages', () => {
   const html = renderBody(sample());
-  for (const id of ['overview', 'files', 'map', 'story', 'settings']) assert.ok(html.includes(`data-page="${id}"`), id);
+  for (const id of ['overview', 'files', 'map', 'calendar', 'story', 'settings', 'help']) assert.ok(html.includes(`data-page="${id}"`), id);
 });
 
 test('files page escapes names and links to the first red line', () => {
@@ -68,4 +71,24 @@ test('shell has a strict content security policy and a tab bar', () => {
   const html = shell('abc123', 'vscode-resource:');
   assert.ok(html.includes("script-src 'nonce-abc123'"));
   assert.ok(html.includes('data-tab="settings"'));
+});
+
+test('first run shows only the setup page', () => {
+  const html = renderBody({ ...sample(), setupDone: false });
+  assert.ok(html.includes('data-page="setup"'));
+  assert.ok(!html.includes('data-page="files"'));
+  assert.ok(html.includes('data-action="finishSetup"'));
+});
+
+test('help page lists every command with a Run button', () => {
+  const html = renderBody(sample());
+  assert.ok(html.includes('data-command="molina.exportStory"'));
+  assert.ok(html.includes('Ctrl+Shift+P'));
+});
+
+test('overview shows how to connect the app, or its numbers when connected', () => {
+  assert.ok(renderBody(sample()).includes('Not connected yet'));
+  const app = { today: 'x', streak: 5, minutesToday: 20, goalMinutes: 40, projects: { passed: 1, failed: 1 }, linesTyped: 0, linesFlagged: 0, weakTopics: [], upcoming: [] };
+  const html = renderBody({ ...sample(), app });
+  assert.ok(html.includes('From the Molina app') && html.includes('50% of your 40 minute goal'));
 });
