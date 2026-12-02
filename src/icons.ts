@@ -34,6 +34,7 @@ export const ICONS: Record<string, string> = {
   'target': '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/><path d="M12 12h.01"/>',
   'shield': '<path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/>',
   'menu': '<path d="M4 7h16M4 12h16M4 17h16"/>',
+  'cards': '<rect x="3.5" y="8" width="13" height="12" rx="2.5"/><path d="M7.5 8V6.5a2 2 0 0 1 2-2H18.5a2 2 0 0 1 2 2V15a2 2 0 0 1-2 2H17"/>',
 };
 
 /** A ready-to-use inline SVG that takes the text colour (currentColor). */
