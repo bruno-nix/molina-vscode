@@ -28,6 +28,8 @@ import { between, CalEvent, expandIcs, fromApp, fromLocal, LocalEvent } from './
 import { parseIcs } from './ics';
 import { addDays, isDate, isTime, todayLocal } from './dates';
 import { readAppState, resolveDataFolder } from './appconfig';
+import { loadKey, seal, signText, verify, verifyText } from './integrity';
+import { buildReport, Project, simplePdf, toPdfLines, toSql } from './report';
 
 /** What we remember about one open file. */
 interface Tracked {
@@ -68,21 +70,41 @@ let linkedCalendars: { id: string; name: string; url: string }[] = [];
 const calendarCache = new Map<string, CalEvent[]>();     // events read from each linked calendar
 let calendarStatus = '';
 let calendarWeeks = 0;                                   // how many weeks the calendar is moved from today
+let projects: Project[] = [];                            // every project you started in this workspace
+let activeProject: Project | null = null;                // null = not tracking
 let setupDone = true;                                    // false until the first-run setup is finished
 
-// Two decoration styles: the only colours the extension uses.
-const typedStyle = vscode.window.createTextEditorDecorationType({
-  isWholeLine: true,
-  backgroundColor: 'rgba(46, 160, 67, 0.16)',
-  overviewRulerColor: 'rgba(46, 160, 67, 0.8)',
-  overviewRulerLane: vscode.OverviewRulerLane.Left,
-});
-const flaggedStyle = vscode.window.createTextEditorDecorationType({
-  isWholeLine: true,
-  backgroundColor: 'rgba(248, 81, 73, 0.20)',
-  overviewRulerColor: 'rgba(248, 81, 73, 0.9)',
-  overviewRulerLane: vscode.OverviewRulerLane.Left,
-});
+// Two decoration styles. They are made again when you change "molina.markStyle".
+// Marks are drawn so the editor's own syntax colours stay readable:
+//   gutter icon + thin left stripe (default), or a very light background.
+let typedStyle: vscode.TextEditorDecorationType;
+let flaggedStyle: vscode.TextEditorDecorationType;
+
+function createStyles(): void {
+  typedStyle?.dispose();
+  flaggedStyle?.dispose();
+  const mode = vscode.workspace.getConfiguration('molina').get<string>('markStyle', 'both');
+  const make = (color: string, soft: string, icon: string): vscode.TextEditorDecorationType => {
+    const options: vscode.DecorationRenderOptions = {
+      isWholeLine: true,
+      overviewRulerColor: color,
+      overviewRulerLane: vscode.OverviewRulerLane.Left,
+    };
+    if (mode === 'gutter' || mode === 'both') {
+      options.gutterIconPath = extContext.asAbsolutePath(path.join('media', icon));
+      options.gutterIconSize = 'contain';
+    }
+    if (mode === 'border' || mode === 'both') {
+      options.borderWidth = '0 0 0 3px';
+      options.borderStyle = 'solid';
+      options.borderColor = color;
+    }
+    if (mode === 'background') options.backgroundColor = soft;
+    return vscode.window.createTextEditorDecorationType(options);
+  };
+  typedStyle = make('rgba(46, 160, 67, 0.9)', 'rgba(46, 160, 67, 0.10)', 'gutter-typed.svg');
+  flaggedStyle = make('rgba(248, 81, 73, 0.95)', 'rgba(248, 81, 73, 0.12)', 'gutter-flagged.svg');
+}
 
 /** Is this a normal file inside the workspace that we should track? */
 function isTrackable(doc: vscode.TextDocument): boolean {
@@ -104,7 +126,7 @@ function getTracked(context: vscode.ExtensionContext, doc: vscode.TextDocument):
   let t = tracked.get(key);
   if (!t) {
     // Try to restore marks saved last time. Only trust them if the line count matches.
-    const saved = context.workspaceState.get<Record<string, Mark[]>>('molina.marks', {})[key];
+    const saved = context.workspaceState.get<Record<string, Mark[]>>(pk('marks'), {})[key];
     const marks: Mark[] = saved && saved.length === doc.lineCount ? saved : new Array<Mark>(doc.lineCount).fill(null);
     t = { marks, lastText: doc.getText() };
     tracked.set(key, t);
@@ -115,7 +137,7 @@ function getTracked(context: vscode.ExtensionContext, doc: vscode.TextDocument):
 /** Called for every edit in every file. */
 function onChange(context: vscode.ExtensionContext, e: vscode.TextDocumentChangeEvent): void {
   const doc = e.document;
-  if (!isTrackable(doc) || e.contentChanges.length === 0) return;
+  if (!activeProject || !isTrackable(doc) || e.contentChanges.length === 0) return;
   const t = getTracked(context, doc);
 
   const isUndoRedo = e.reason !== undefined;
@@ -166,7 +188,8 @@ function blankChecker(text: string): (i: number) => boolean {
 /** Colours the lines of one editor. */
 function paint(editor: vscode.TextEditor): void {
   const doc = editor.document;
-  if (!isTrackable(doc) || !highlightsOn) {
+  const markStyle = vscode.workspace.getConfiguration('molina').get<string>('markStyle', 'both');
+  if (!isTrackable(doc) || !highlightsOn || markStyle === 'off') {
     editor.setDecorations(typedStyle, []);
     editor.setDecorations(flaggedStyle, []);
     return;
@@ -201,7 +224,7 @@ function allTotals(): Totals {
 /** Text in the status bar, like "Molina 87% typed". */
 function updateStatusBar(): void {
   const totals = allTotals();
-  statusBar.text = `$(mortar-board) Molina ${typedPercent(totals)}% typed`;
+  statusBar.text = activeProject ? `$(mortar-board) Molina ${typedPercent(totals)}% typed` : '$(mortar-board) Molina: no project';
   statusBar.tooltip = 'Click for the Molina summary';
   statusBar.show();
 }
@@ -215,24 +238,20 @@ function dataFolder(): string {
 /** Writes the report into Molina's inbox. */
 function writeReport(context: vscode.ExtensionContext): string | undefined {
   const folder = vscode.workspace.workspaceFolders?.[0];
-  if (!folder) return undefined;
+  if (!folder || !activeProject) return undefined;
 
-  const segments: Segment[] = [];
   const saved: Record<string, Mark[]> = {};
-  for (const [key, t] of tracked) {
-    segments.push(...segmentsFromLines(key, t.marks, blankChecker(t.lastText)));
-    saved[key] = t.marks;
-  }
+  for (const [key, t] of tracked) saved[key] = t.marks;
 
-  const report = { version: 1, workspace: folder.name, commitMarkers, segments };
   const inbox = path.join(dataFolder(), 'inbox');
   try {
     fs.mkdirSync(inbox, { recursive: true });
-    const file = path.join(inbox, `${folder.name}.json`);
+    const sealed = sealedReport(false);
+    const file = path.join(inbox, `${folder.name}-${activeProject.id}.json`);
     // Write to a temporary file first so Molina never reads half a file.
-    fs.writeFileSync(`${file}.tmp`, JSON.stringify(report, null, 2));
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(sealed, null, 2));
     fs.renameSync(`${file}.tmp`, file);
-    void context.workspaceState.update('molina.marks', saved);
+    void context.workspaceState.update(pk('marks'), saved);
     dirty = false;
     return file;
   } catch (err) {
@@ -333,6 +352,7 @@ async function refreshFileList(): Promise<void> {
 
 /** Adds one event to the story (keeps the last 2000). */
 function logEvent(kind: ActivityEvent['kind'], file: string, to?: string): void {
+  if (!activeProject) return;
   if (file === '' || OWN_FILES.includes(path.basename(file))) return;
   events.push({ t: Date.now(), kind, path: file, ...(to ? { to } : {}) });
   if (events.length > 2000) events = events.slice(-2000);
@@ -340,6 +360,7 @@ function logEvent(kind: ActivityEvent['kind'], file: string, to?: string): void 
 
 /** Every 15 seconds: if you are really working, add 15 seconds to the clock. */
 function tickFocus(): void {
+  if (!activeProject) return;
   if (!vscode.window.state.focused) return;
   if (Date.now() - lastActivity > 120_000) return; // idle for 2 minutes = not working
   const editor = vscode.window.activeTextEditor;
@@ -353,10 +374,11 @@ function tickFocus(): void {
 
 /** Saves the recorded story data so it survives closing VS Code. */
 function saveState(): void {
-  void extContext.workspaceState.update('molina.events', events);
-  void extContext.workspaceState.update('molina.focusByFile', focusByFile);
-  void extContext.workspaceState.update('molina.focusByDay', focusByDay);
-  void extContext.workspaceState.update('molina.snapshot', snapshot);
+  if (!activeProject) return;
+  void extContext.workspaceState.update(pk('events'), events);
+  void extContext.workspaceState.update(pk('focusByFile'), focusByFile);
+  void extContext.workspaceState.update(pk('focusByDay'), focusByDay);
+  void extContext.workspaceState.update(pk('snapshot'), snapshot);
 }
 
 // ---------------------------------------------------------------------------
@@ -436,7 +458,10 @@ function getData(): DashboardData {
       appCommand: cfg.get<string>('appCommand', 'molina'),
       watchClipboard: cfg.get<boolean>('watchClipboard', true),
       scanCommits: cfg.get<boolean>('scanCommits', true),
+      markStyle: cfg.get<string>('markStyle', 'both'),
     },
+    project: activeProject ? { id: activeProject.id, name: activeProject.name, started: activeProject.started } : null,
+    history: projects.filter((p) => p !== activeProject).slice(-3).reverse().map((p) => ({ id: p.id, name: p.name, started: p.started, ended: p.ended })),
     setupDone,
     app,
     calendarAnchor: anchor,
@@ -637,12 +662,176 @@ async function finishSetup(fields: Record<string, unknown> | undefined): Promise
   await extContext.globalState.update('molina.setupDone', true);
   scheduleRefresh();
   vscode.window.showInformationMessage('Molina is ready. Start coding, and open the Molina icon any time.');
+  void askProject();
 }
 
 /** Shows the Molina side bar, optionally on a given tab. */
 async function showDashboard(tab?: string): Promise<void> {
   await vscode.commands.executeCommand('workbench.view.extension.molina');
   if (tab) dashboard.goto(tab);
+}
+
+
+// ---------------------------------------------------------------------------
+// Projects: you decide when a project starts and ends
+// ---------------------------------------------------------------------------
+
+/** Storage key for the data of the active project. */
+function pk(name: string): string {
+  return `molina.p.${activeProject?.id ?? 'none'}.${name}`;
+}
+
+/** Remembers the list of projects and which one is active. */
+function saveProjects(): void {
+  void extContext.workspaceState.update('molina.projects', projects);
+  void extContext.workspaceState.update('molina.activeProject', activeProject?.id ?? null);
+}
+
+/** Loads the recorded data of the active project and starts tracking open files again. */
+function loadProjectData(): void {
+  events = extContext.workspaceState.get<ActivityEvent[]>(pk('events'), []);
+  focusByFile = extContext.workspaceState.get<Record<string, number>>(pk('focusByFile'), {});
+  focusByDay = extContext.workspaceState.get<Record<string, number>>(pk('focusByDay'), {});
+  snapshot = extContext.workspaceState.get<{ time: string; files: string[] } | null>(pk('snapshot'), null);
+  tracked.clear();
+  for (const doc of vscode.workspace.textDocuments) if (isTrackable(doc)) getTracked(extContext, doc);
+}
+
+/** Starts a brand-new project: nothing from earlier work is mixed in. */
+async function startProject(name: string): Promise<void> {
+  const project: Project = { id: newId(), name, started: new Date().toISOString(), ended: null, kind: 'new' };
+  projects.push(project);
+  activeProject = project;
+  events = [];
+  focusByFile = {};
+  focusByDay = {};
+  snapshot = null;
+  tracked.clear();
+  await refreshFileList();
+  for (const doc of vscode.workspace.textDocuments) if (isTrackable(doc)) getTracked(extContext, doc);
+  dirty = true;
+  saveProjects();
+  saveState();
+  scheduleRefresh();
+  vscode.window.showInformationMessage(`Molina: tracking "${name}". Press End Project when you finish.`);
+}
+
+/** Goes back to an earlier project and keeps adding to it. */
+function resumeProject(project: Project): void {
+  project.ended = null;
+  project.kind = 'continued';
+  activeProject = project;
+  loadProjectData();
+  dirty = true;
+  saveProjects();
+  scheduleRefresh();
+  vscode.window.showInformationMessage(`Molina: continuing "${project.name}".`);
+}
+
+/** Is this a new project, or a continuation? Asked when you open a folder with no active project. */
+async function askProject(): Promise<void> {
+  if (activeProject || !vscode.workspace.workspaceFolders?.[0]) return;
+  const last = [...projects].reverse()[0];
+  const choices = ['New project', ...(last ? [`Continue "${last.name}"`] : []), 'Not now'];
+  const pick = await vscode.window.showInformationMessage('Molina: is this a NEW project you are starting?', ...choices);
+  if (pick === 'New project') await vscode.commands.executeCommand('molina.startProject');
+  else if (pick && last && pick.startsWith('Continue')) resumeProject(last);
+}
+
+/** Builds the report for the active project and seals it (signature + fingerprint). */
+function sealedReport(chain: boolean): Record<string, unknown> {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  const project = activeProject as Project;
+  const segments: Segment[] = [];
+  const perFile: { path: string; typed: number; pasted: number; suspect: number }[] = [];
+  for (const [key, t] of tracked) {
+    const blank = blankChecker(t.lastText);
+    segments.push(...segmentsFromLines(key, t.marks, blank));
+    const c = countLines(t.marks, blank);
+    if (c.typed + c.pasted + c.suspect > 0) perFile.push({ path: key, typed: c.typed, pasted: c.pasted, suspect: c.suspect });
+  }
+  const days = new Set([...Object.keys(focusByDay), ...events.map((e) => dayKey(e.t))]);
+  const report = buildReport({
+    workspace: folder?.name ?? 'workspace',
+    project,
+    commitMarkers,
+    segments,
+    totals: allTotals(),
+    activeSeconds: Object.values(focusByDay).reduce((a, b) => a + b, 0),
+    days: days.size,
+    filesCreated: events.filter((e) => e.kind === 'created').length,
+    perFile,
+  });
+  const previous = chain ? extContext.globalState.get<string>('molina.lastReportHash', '') : '';
+  const sealed = seal(report, loadKey(dataFolder()), new Date().toISOString().slice(0, 19).replace('T', ' '), previous);
+  if (chain) void extContext.globalState.update('molina.lastReportHash', (sealed.integrity as { hash: string }).hash);
+  return sealed;
+}
+
+/** Writes the signed report as JSON, PDF and/or SQL into <project>/molina-reports. */
+async function exportReport(format: 'json' | 'pdf' | 'sql' | 'all'): Promise<string[]> {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  if (!folder || !activeProject) {
+    void vscode.window.showWarningMessage('Molina: start a project first.');
+    return [];
+  }
+  const sealed = sealedReport(true);
+  const key = loadKey(dataFolder());
+  const dir = vscode.Uri.joinPath(folder.uri, 'molina-reports');
+  await vscode.workspace.fs.createDirectory(dir);
+  const base = `${activeProject.name.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').toLowerCase() || 'project'}-${new Date().toISOString().slice(0, 10)}`;
+  const written: string[] = [];
+  const write = async (ext: string, data: Buffer | string): Promise<void> => {
+    const target = vscode.Uri.joinPath(dir, `${base}.${ext}`);
+    await vscode.workspace.fs.writeFile(target, Buffer.from(data as string));
+    written.push(target.fsPath);
+  };
+  // The JSON is always written: the PDF and SQL are checked against it.
+  await write('json', JSON.stringify(sealed, null, 2));
+  if (format === 'pdf' || format === 'all') await write('pdf', simplePdf(toPdfLines(sealed)));
+  if (format === 'sql' || format === 'all') await write('sql', signText(toSql(sealed), key));
+  const open = await vscode.window.showInformationMessage(`Molina: signed report saved in molina-reports (${written.map((w) => path.basename(w)).join(', ')}).`, 'Show folder');
+  if (open) void vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(written[0]));
+  return written;
+}
+
+/** Ends the active project: saves signed reports, sends the final one to the app, stops tracking. */
+async function endProject(): Promise<void> {
+  if (!activeProject) return void vscode.window.showInformationMessage('Molina: there is no active project.');
+  const sure = await vscode.window.showWarningMessage(
+    `End the project "${activeProject.name}"? Molina saves the final signed report and stops tracking until you start or continue a project.`,
+    { modal: true },
+    'End project',
+  );
+  if (sure !== 'End project') return;
+  activeProject.ended = new Date().toISOString();
+  saveState();
+  writeReport(extContext);
+  await exportReport('all');
+  activeProject = null;
+  tracked.clear();
+  saveProjects();
+  scheduleRefresh();
+}
+
+/** Checks a report file made by Molina. */
+async function verifyReportFile(): Promise<void> {
+  const picked = await vscode.window.showOpenDialog({ canSelectMany: false, filters: { 'Molina reports': ['json', 'sql'] } });
+  if (!picked?.[0]) return;
+  const key = loadKey(dataFolder());
+  const text = Buffer.from(await vscode.workspace.fs.readFile(picked[0])).toString('utf8');
+  let verdict: 'genuine' | 'modified' | 'unsigned';
+  if (picked[0].fsPath.endsWith('.sql')) verdict = verifyText(text, key);
+  else {
+    try {
+      verdict = verify(JSON.parse(text), key);
+    } catch {
+      return void vscode.window.showWarningMessage('Molina: that file is not a Molina report.');
+    }
+  }
+  if (verdict === 'genuine') void vscode.window.showInformationMessage('Molina: GENUINE. This report is exactly as it was made.');
+  else if (verdict === 'modified') void vscode.window.showErrorMessage('Molina: MODIFIED. This report was changed after it was made. Do not trust it.');
+  else void vscode.window.showWarningMessage('Molina: UNSIGNED. This file has no Molina signature.');
 }
 
 /** Handles every message that comes from the dashboard buttons. */
@@ -694,6 +883,15 @@ async function handleMessage(m: { type: string; [key: string]: unknown }): Promi
       return scheduleRefresh();
     case 'syncCalendars': return syncCalendars();
     case 'openApp': return openApp();
+    case 'startProject': return void vscode.commands.executeCommand('molina.startProject');
+    case 'endProject': return endProject();
+    case 'continueProject': {
+      const found = projects.find((p) => p.id === String(m.id ?? ''));
+      if (found) resumeProject(found);
+      return;
+    }
+    case 'exportReport': return void vscode.commands.executeCommand('molina.exportReport');
+    case 'verifyReport': return verifyReportFile();
     case 'finishSetup': return finishSetup(m.fields as Record<string, unknown> | undefined);
     case 'runSetup':
       setupDone = false;
@@ -710,13 +908,26 @@ export function activate(context: vscode.ExtensionContext): void {
   highlightsOn = config().get<boolean>('highlights', true);
 
   // Load what we recorded last time.
-  events = context.workspaceState.get<ActivityEvent[]>('molina.events', []);
-  focusByFile = context.workspaceState.get<Record<string, number>>('molina.focusByFile', {});
-  focusByDay = context.workspaceState.get<Record<string, number>>('molina.focusByDay', {});
-  snapshot = context.workspaceState.get<{ time: string; files: string[] } | null>('molina.snapshot', null);
   localEvents = context.globalState.get<LocalEvent[]>('molina.localEvents', []);
   linkedCalendars = context.globalState.get<{ id: string; name: string; url: string }[]>('molina.calendars', []);
   setupDone = context.globalState.get<boolean>('molina.setupDone', false);
+
+  // Projects: you choose when one starts and ends.
+  projects = context.workspaceState.get<Project[]>('molina.projects', []);
+  const activeId = context.workspaceState.get<string | null>('molina.activeProject', null);
+  activeProject = projects.find((p) => p.id === activeId && !p.ended) ?? null;
+  // Older versions had no projects: adopt that data as the first project.
+  if (projects.length === 0 && context.workspaceState.get<unknown>('molina.events', undefined) !== undefined) {
+    const legacy: Project = { id: 'first', name: 'First project', started: new Date().toISOString(), ended: null, kind: 'new' };
+    projects.push(legacy);
+    activeProject = legacy;
+    for (const name of ['events', 'focusByFile', 'focusByDay', 'snapshot', 'marks']) {
+      void context.workspaceState.update(`molina.p.first.${name}`, context.workspaceState.get<unknown>(`molina.${name}`, undefined));
+    }
+    saveProjects();
+  }
+  loadProjectData();
+  createStyles();
 
   // The dashboard screen (side bar and big view) and the Explorer badges.
   dashboard = new Dashboard({ getData, handle: (m) => void handleMessage(m) });
@@ -769,6 +980,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('molina')) {
         highlightsOn = config().get<boolean>('highlights', true);
+        if (e.affectsConfiguration('molina.markStyle')) createStyles();
         scheduleRefresh();
       }
     }),
@@ -776,6 +988,33 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.commands.registerCommand('molina.openDashboard', () => dashboard.openPanel()),
+    vscode.commands.registerCommand('molina.startProject', async () => {
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      if (!folder) return void vscode.window.showWarningMessage('Molina: open a folder first.');
+      if (activeProject) {
+        const end = await vscode.window.showWarningMessage(`"${activeProject.name}" is still active. End it and start a new project?`, { modal: true }, 'End it and start new');
+        if (end !== 'End it and start new') return;
+        await endProject();
+        if (activeProject) return; // the user cancelled
+      }
+      const name = await vscode.window.showInputBox({ prompt: 'Name of the new project', value: folder.name, validateInput: (v) => (v.trim() ? undefined : 'Please type a name') });
+      if (name) await startProject(name.trim());
+    }),
+    vscode.commands.registerCommand('molina.endProject', () => endProject()),
+    vscode.commands.registerCommand('molina.continueProject', async () => {
+      const ended = projects.filter((p) => p !== activeProject);
+      if (ended.length === 0) return void vscode.window.showInformationMessage('Molina: there is no earlier project to continue.');
+      const pick = await vscode.window.showQuickPick(ended.map((p) => ({ label: p.name, description: `started ${p.started.slice(0, 10)}`, project: p })), { placeHolder: 'Continue which project?' });
+      if (pick) resumeProject(pick.project);
+    }),
+    vscode.commands.registerCommand('molina.exportReport', async () => {
+      const pick = await vscode.window.showQuickPick(
+        [{ label: 'All (JSON + PDF + SQL)', f: 'all' }, { label: 'JSON', f: 'json' }, { label: 'PDF (with a signed JSON copy)', f: 'pdf' }, { label: 'SQL', f: 'sql' }],
+        { placeHolder: 'Export the signed report as...' },
+      );
+      if (pick) await exportReport(pick.f as 'json' | 'pdf' | 'sql' | 'all');
+    }),
+    vscode.commands.registerCommand('molina.verifyReport', () => verifyReportFile()),
     vscode.commands.registerCommand('molina.refreshCalendars', () => syncCalendars()),
     vscode.commands.registerCommand('molina.openApp', () => openApp()),
     vscode.commands.registerCommand('molina.setup', async () => {
@@ -806,7 +1045,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (yes !== 'Reset') return;
       tracked.clear();
       for (const doc of vscode.workspace.textDocuments) if (isTrackable(doc)) getTracked(context, doc);
-      void context.workspaceState.update('molina.marks', {});
+      void context.workspaceState.update(pk('marks'), {});
       dirty = true;
       scheduleRefresh();
     }),
@@ -833,6 +1072,9 @@ export function activate(context: vscode.ExtensionContext): void {
       if (choice) void showDashboard();
     });
   }
+
+  // Not tracking yet? Ask: is this a new project?
+  if (setupDone && !activeProject) setTimeout(() => void askProject(), 2500);
 
   scanCommits();
   void refreshFileList().then(scheduleRefresh);

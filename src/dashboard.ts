@@ -59,7 +59,10 @@ export interface DashboardData {
     appCommand: string;
     watchClipboard: boolean;
     scanCommits: boolean;
+    markStyle: string;
   };
+  project: { id: string; name: string; started: string } | null;
+  history: { id: string; name: string; started: string; ended: string | null }[];
   setupDone: boolean;
   app: AppState | null;
   calendarAnchor: string;
@@ -81,6 +84,11 @@ export const COMMANDS: { id: string; title: string; text: string }[] = [
   { id: 'molina.showSummary', title: 'Show Summary', text: 'A quick popup: how many lines you typed, pasted or inserted at once.' },
   { id: 'molina.sendReport', title: 'Send Report Now', text: 'Sends the typed/pasted report to the Molina app right now. It also happens automatically every 30 seconds and when you save.' },
   { id: 'molina.toggleHighlights', title: 'Toggle Highlights', text: 'Turns the green (typed) and red (pasted or inserted) line colours on or off.' },
+  { id: 'molina.startProject', title: 'Start New Project', text: 'Tells Molina a new project begins. Earlier work is never mixed in. Molina also asks this when you open a folder with no active project.' },
+  { id: 'molina.endProject', title: 'End Project', text: 'Finishes the project: saves signed reports (JSON, PDF, SQL) in molina-reports, sends the final report to the app, and stops tracking.' },
+  { id: 'molina.continueProject', title: 'Continue Earlier Project', text: 'Picks an earlier project up again and keeps adding to it.' },
+  { id: 'molina.exportReport', title: 'Export Report', text: 'Saves a signed report as JSON, PDF or SQL. Any later edit to the file can be detected.' },
+  { id: 'molina.verifyReport', title: 'Verify Report', text: 'Checks a Molina report file. Tells you if it is genuine or was modified.' },
   { id: 'molina.exportStory', title: 'Export Project Story', text: 'Writes PROJECT_STORY.md in your project: structure, diagram, timeline and authorship. Share it so others can follow your work.' },
   { id: 'molina.saveMapSvg', title: 'Save Project Map as SVG', text: 'Saves the Map as a picture file (project-map.svg) you can put in a README.' },
   { id: 'molina.copyMermaid', title: 'Copy Structure as Mermaid', text: 'Copies the folder structure as text that GitHub draws as a diagram.' },
@@ -120,6 +128,33 @@ function appCard(d: DashboardData): string {
   </section>`;
 }
 
+/** The card that shows the active project (or asks you to start one). */
+function projectCard(d: DashboardData): string {
+  if (d.project) {
+    return card(
+      'Project',
+      'target',
+      `<p><b>${esc(d.project.name)}</b></p>
+       <p class="small muted">Started ${esc(prettyDay(d.project.started.slice(0, 10)))}. Molina records only this project.</p>
+       <div class="actions tight">
+         <button class="btn danger" data-action="endProject">End project</button>
+         <button class="btn" data-action="startProject">New project</button>
+         <button class="btn" data-action="exportReport">Export report</button>
+         <button class="btn" data-action="verifyReport">Verify a report</button>
+       </div>`,
+    );
+  }
+  const earlier = d.history.map((h) => `<button class="btn small" data-action="continueProject" data-id="${esc(h.id)}">Continue ${esc(h.name)}</button>`).join(' ');
+  return card(
+    'No active project',
+    'target',
+    `<p class="small muted">Molina is not recording. Is this a new project? Start one so earlier work is never mixed in. When you finish, press End project: it saves signed reports.</p>
+     <div class="actions tight"><button class="btn primary" data-action="startProject">Start a new project</button><button class="btn" data-action="verifyReport">Verify a report</button></div>
+     ${earlier ? `<p class="small muted">Or continue an earlier one:</p>${earlier}` : ''}`,
+    'warn',
+  );
+}
+
 /** Page: Home. */
 function overview(d: DashboardData): string {
   const flagged = d.pasted + d.suspect;
@@ -129,6 +164,7 @@ function overview(d: DashboardData): string {
     ? next.map((e) => `<div class="event"><span class="muted small">${esc(prettyDay(e.day))}${e.start ? ' ' + esc(e.start) : ''}</span><span>${esc(e.title)}</span></div>`).join('')
     : '<p class="muted small">Nothing planned. Open Plan to add events or link a calendar.</p>';
   return `
+  ${projectCard(d)}
   <section class="card hero">
     ${donut(d.percentTyped, hasData)}
     <div class="legend-col">
@@ -229,7 +265,10 @@ function toggle(key: string, label: string, on: boolean, hint = ''): string {
 /** Page: Settings. */
 function settings(d: DashboardData): string {
   const s = d.settings;
-  return `${card('Display', 'settings', toggle('highlights', 'Colour lines in the editor', s.highlights) + toggle('explorerBadges', 'Mark files in the Explorer', s.explorerBadges))}
+  return `${card('Display', 'settings', toggle('highlights', 'Mark typed and pasted lines in the editor', s.highlights) + toggle('explorerBadges', 'Mark files in the Explorer', s.explorerBadges)
+      + `<label class="field">How lines are marked
+        <select data-setting="markStyle">${[['both', 'Gutter icon + thin stripe (keeps syntax colours)'], ['gutter', 'Gutter icon only'], ['border', 'Thin stripe only'], ['background', 'Light background tint'], ['off', 'Do not mark lines']].map(([v, l]) => `<option value="${v}" ${s.markStyle === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <small class="muted">Green = typed by you, red = pasted or inserted at once. Your code keeps its normal syntax colours.</small></label>`)}
   ${card('Privacy and detection', 'shield', toggle('watchClipboard', 'Compare pastes with my clipboard', s.watchClipboard, 'Needed to tell a paste from typing. The text is compared in memory and never saved or sent.')
       + toggle('scanCommits', 'Look for AI markers in git commits', s.scanCommits, 'Reads commit messages in this folder only.')
       + `<label class="field">Mark an insert as suspect from this many characters<input type="number" min="10" max="500" data-setting="largeInsertChars" value="${s.largeInsertChars}"></label>`)}
@@ -338,7 +377,7 @@ export function shell(nonce: string, cspSource: string): string {
   .event { display:flex; gap:10px; padding:4px 0; border-bottom:1px solid var(--line); } .event span:last-child { overflow:hidden; text-overflow:ellipsis; }
   .switch { display:flex; gap:8px; align-items:flex-start; margin:8px 0; } .field { display:grid; gap:6px; margin:8px 0; }
   input[type=text], input[type=number], input:not([type]) { padding:8px 10px; border-radius:10px; border:1px solid var(--line); color:inherit; background:var(--vscode-input-background); width:100%; font:inherit; }
-  input[type=number] { width:130px; } .form { display:grid; gap:8px; } .two { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  input[type=number] { width:130px; } select { padding:8px 10px; border-radius:10px; border:1px solid var(--line); color:inherit; background:var(--vscode-dropdown-background, var(--vscode-input-background)); width:100%; font:inherit; } .form { display:grid; gap:8px; } .two { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
   code { word-break:break-all; font-family:var(--vscode-editor-font-family); font-size:.9em; }
   .cmd { display:flex; justify-content:space-between; gap:10px; align-items:center; padding:8px 0; border-bottom:1px solid var(--line); } .steps { padding-left:18px; margin:0; } .steps li { margin:4px 0; }
   .okc { color:var(--ok); } .badc { color:var(--bad); } .welcome h2 { margin:6px 0; }

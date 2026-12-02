@@ -33,7 +33,8 @@ function sample(): DashboardData {
     drift: { since: '2026-11-28', added: ['c.py'], removed: [] },
     recentEvents: [{ t: Date.now(), kind: 'created', path: 'a.py' }],
     activeMinutesTotal: 95, daysWorked: 2,
-    settings: { highlights: true, explorerBadges: true, largeInsertChars: 40, dataFolder: '', resolvedFolder: '/home/me/.local/share/molina', appCommand: 'molina', watchClipboard: true, scanCommits: true },
+    settings: { highlights: true, explorerBadges: true, largeInsertChars: 40, dataFolder: '', resolvedFolder: '/home/me/.local/share/molina', appCommand: 'molina', watchClipboard: true, scanCommits: true, markStyle: 'both' },
+    project: { id: 'p1', name: 'Todo app', started: '2026-12-01T09:00:00' }, history: [],
     setupDone: true, app: null, calendarAnchor: '2026-11-30', today: '2026-11-30',
     events: [{ title: 'Rust class', day: '2026-12-01', start: '09:00', end: '', kind: 'imported', id: '' }],
     calendars: [{ id: 'c1', name: 'School', url: 'https://x/a.ics', count: 3 }], calendarStatus: 'School: 3 events.',
@@ -91,4 +92,22 @@ test('overview shows how to connect the app, or its numbers when connected', () 
   const app = { today: 'x', streak: 5, minutesToday: 20, goalMinutes: 40, projects: { passed: 1, failed: 1 }, linesTyped: 0, linesFlagged: 0, weakTopics: [], upcoming: [] };
   const html = renderBody({ ...sample(), app });
   assert.ok(html.includes('From the Molina app') && html.includes('50% of your 40 minute goal'));
+});
+
+test('home shows the active project with End and Export buttons', () => {
+  const html = renderBody(sample());
+  assert.ok(html.includes('Todo app'));
+  assert.ok(html.includes('data-action="endProject"') && html.includes('data-action="exportReport"') && html.includes('data-action="verifyReport"'));
+});
+
+test('without a project it asks you to start one and offers earlier ones', () => {
+  const html = renderBody({ ...sample(), project: null, history: [{ id: 'old', name: 'Old app', started: '2026-11-01T09:00:00', ended: '2026-11-20T09:00:00' }] });
+  assert.ok(html.includes('No active project'));
+  assert.ok(html.includes('data-action="startProject"'));
+  assert.ok(html.includes('data-id="old"'));
+});
+
+test('settings lets you choose how lines are marked', () => {
+  const html = renderBody(sample());
+  assert.ok(html.includes('data-setting="markStyle"') && html.includes('keeps syntax colours'));
 });

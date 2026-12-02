@@ -2,7 +2,7 @@
   "name": "molina-vscode",
   "displayName": "Molina",
   "description": "A dashboard in VS Code that shows which lines you typed (green) and which were pasted or inserted (red), maps your project, tells the story of how you built it, and reports to the Molina study app.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "bruno-nix",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -71,6 +71,26 @@
       {
         "command": "molina.help",
         "title": "Molina: Help"
+      },
+      {
+        "command": "molina.startProject",
+        "title": "Molina: Start New Project"
+      },
+      {
+        "command": "molina.endProject",
+        "title": "Molina: End Project"
+      },
+      {
+        "command": "molina.continueProject",
+        "title": "Molina: Continue Earlier Project"
+      },
+      {
+        "command": "molina.exportReport",
+        "title": "Molina: Export Signed Report (JSON, PDF, SQL)"
+      },
+      {
+        "command": "molina.verifyReport",
+        "title": "Molina: Verify Report"
       }
     ],
     "configuration": {
@@ -110,6 +130,25 @@
           "type": "boolean",
           "default": true,
           "description": "Look for AI co-author markers in recent git commit messages."
+        },
+        "molina.markStyle": {
+          "type": "string",
+          "default": "both",
+          "enum": [
+            "both",
+            "gutter",
+            "border",
+            "background",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Gutter icon plus a thin stripe (keeps your syntax colours)",
+            "Gutter icon only",
+            "Thin stripe only",
+            "Light background tint",
+            "Do not mark lines"
+          ],
+          "description": "How typed (green) and pasted (red) lines are marked."
         }
       }
     },

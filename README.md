@@ -8,6 +8,24 @@ and which were pasted or inserted.
 - A **Molina icon** in the Activity Bar (left side) opens the dashboard.
 - Files get a small badge in the Explorer: red `!` or green check.
 
+## Projects: you decide when one starts and ends
+
+Molina only records while a project is active, so old work is never mixed into new work.
+- When you open a folder with no active project, Molina asks: **is this a new project?** (New, Continue the last one, or Not now).
+- **Molina: Start New Project** starts a clean one. **Molina: End Project** finishes it: it saves signed reports (JSON, PDF, SQL) in `molina-reports/`, sends the final report to the app, and stops tracking.
+- **Continue Earlier Project** picks an old one up again. Each project has its own marks, timeline and reports.
+
+## Signed reports
+
+Reports are signed (SHA-256 fingerprint + HMAC) with the same secret key the Molina app uses (`<data folder>/keys/report.key`).
+Edit a report afterwards and **Molina: Verify Report** (or the app) shows MODIFIED. The PDF prints its Report ID and is saved with a signed JSON copy.
+Honest limit: anyone with the key file can re-sign a changed report. This detects edits; it is not an unbreakable seal.
+
+## Colours that keep your syntax colours
+
+Lines are marked with a small **gutter icon and a thin stripe**, not a background, so keywords, functions, variables and comments keep their normal colours.
+Green = typed by you, red = pasted or inserted at once. Change it in Settings > "How lines are marked" (stripe, icon, light background, or off).
+
 ## First time: setup
 
 After installing, the Molina side bar opens by itself with a short setup. Nothing is decided for you:
@@ -56,7 +74,7 @@ Molina borrows those ideas for your own project:
 ## Install
 
 ```bash
-code --install-extension molina-vscode-0.3.0.vsix
+code --install-extension molina-vscode-0.4.0.vsix
 ```
 
 Then open your `molina-practice` folder in VS Code and write code as usual.
@@ -87,6 +105,9 @@ The story data (file names, times) stays in VS Code's workspace storage on your 
 | Molina: Open Molina App | Starts the app |
 | Molina: Welcome and Setup | First-time setup again |
 | Molina: Help | Opens the Help tab |
+| Molina: Start New Project / End Project / Continue Earlier Project | Choose when a project starts and ends |
+| Molina: Export Signed Report (JSON, PDF, SQL) | Saves signed reports in `molina-reports/` |
+| Molina: Verify Report | Tells you if a report file was modified |
 | Molina: Reset Tracking For This Workspace | Forgets all marks |
 
 ## Settings
@@ -97,7 +118,8 @@ The story data (file names, times) stays in VS Code's workspace storage on your 
 | `molina.appCommand` | `molina` | Command that starts the Molina app |
 | `molina.watchClipboard` | true | Compare pastes with your clipboard (never saved or sent) |
 | `molina.scanCommits` | true | Look for AI markers in recent git commits |
-| `molina.highlights` | true | Show green and red lines |
+| `molina.highlights` | true | Mark typed and pasted lines |
+| `molina.markStyle` | both | `both`, `gutter`, `border`, `background` or `off` |
 | `molina.explorerBadges` | true | Show `!` and check marks in the Explorer |
 | `molina.largeInsertChars` | 40 | Inserts this long that are not from your clipboard are marked suspect |
 
@@ -124,7 +146,7 @@ Use it to keep yourself honest and to show your work, not to accuse anyone.
 ```bash
 npm install
 npm test            # compile and run the tests
-npm run package     # builds molina-vscode-0.3.0.vsix
+npm run package     # builds molina-vscode-0.4.0.vsix
 ```
 
 Read the files in this order:
