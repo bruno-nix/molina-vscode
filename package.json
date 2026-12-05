@@ -2,7 +2,7 @@
   "name": "molina-vscode",
   "displayName": "Molina",
   "description": "A dashboard in VS Code that shows which lines you typed (green) and which were pasted or inserted (red), maps your project, tells the story of how you built it, and reports to the Molina study app.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "publisher": "bruno-nix",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -91,6 +91,18 @@
       {
         "command": "molina.verifyReport",
         "title": "Molina: Verify Report"
+      },
+      {
+        "command": "molina.setAiKey",
+        "title": "Molina: Add AI Key (free providers)"
+      },
+      {
+        "command": "molina.askAi",
+        "title": "Molina: Ask AI Coach About My Selection"
+      },
+      {
+        "command": "molina.reviewFile",
+        "title": "Molina: AI Coach Reviews My File"
       }
     ],
     "configuration": {
@@ -113,7 +125,7 @@
         },
         "molina.explorerBadges": {
           "type": "boolean",
-          "default": true,
+          "default": false,
           "description": "Show a red ! or green check next to files in the Explorer."
         },
         "molina.appCommand": {
@@ -133,22 +145,32 @@
         },
         "molina.markStyle": {
           "type": "string",
-          "default": "both",
+          "default": "off",
           "enum": [
-            "both",
+            "off",
             "gutter",
             "border",
-            "background",
-            "off"
+            "both",
+            "background"
           ],
           "enumDescriptions": [
-            "Gutter icon plus a thin stripe (keeps your syntax colours)",
-            "Gutter icon only",
-            "Thin stripe only",
-            "Light background tint",
-            "Do not mark lines"
+            "No marks in the editor (default)",
+            "Small dot in the margin",
+            "Thin stripe",
+            "Margin dot + thin stripe",
+            "Very light tint"
           ],
-          "description": "How typed (green) and pasted (red) lines are marked."
+          "description": "Optional marks for typed/pasted lines. Off by default so they are never confused with errors. Uses teal and violet, never red."
+        },
+        "molina.aiFallback": {
+          "type": "boolean",
+          "default": true,
+          "description": "If the AI you picked runs out, continue with the next AI that has a key."
+        },
+        "molina.aiFallbackOrder": {
+          "type": "string",
+          "default": "",
+          "description": "Provider ids to try next, comma separated (for example groq,cerebras,google)."
         }
       }
     },

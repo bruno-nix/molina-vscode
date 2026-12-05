@@ -35,15 +35,16 @@ function sample(): DashboardData {
     activeMinutesTotal: 95, daysWorked: 2,
     settings: { highlights: true, explorerBadges: true, largeInsertChars: 40, dataFolder: '', resolvedFolder: '/home/me/.local/share/molina', appCommand: 'molina', watchClipboard: true, scanCommits: true, markStyle: 'both' },
     project: { id: 'p1', name: 'Todo app', started: '2026-12-01T09:00:00' }, history: [],
+    coach: { targets: [{ value: 'groq/llama-3.3-70b-versatile', label: 'Groq · Llama 3.3 70B' }], selected: 'groq/llama-3.3-70b-versatile', messages: [{ role: 'user', content: 'What is <ownership>?', provider: '', model: '' }, { role: 'assistant', content: 'One owner.', provider: 'groq', model: 'llama' }], keyRows: [{ id: 'groq', name: 'Groq', hasKey: true, usage: '0 of about 1000 requests used today (estimate)', signup: 'https://console.groq.com/keys' }, { id: 'google', name: 'Google', hasKey: false, usage: 'x', signup: 'https://aistudio.google.com/apikey' }], status: '', busy: false, fallback: true },
     setupDone: true, app: null, calendarAnchor: '2026-11-30', today: '2026-11-30',
     events: [{ title: 'Rust class', day: '2026-12-01', start: '09:00', end: '', kind: 'imported', id: '' }],
     calendars: [{ id: 'c1', name: 'School', url: 'https://x/a.ics', count: 3 }], calendarStatus: 'School: 3 events.',
   };
 }
 
-test('renders all seven pages', () => {
+test('renders all eight pages', () => {
   const html = renderBody(sample());
-  for (const id of ['overview', 'files', 'map', 'calendar', 'story', 'settings', 'help']) assert.ok(html.includes(`data-page="${id}"`), id);
+  for (const id of ['overview', 'files', 'map', 'calendar', 'coach', 'story', 'settings', 'help']) assert.ok(html.includes(`data-page="${id}"`), id);
 });
 
 test('files page escapes names and links to the first red line', () => {
@@ -109,5 +110,14 @@ test('without a project it asks you to start one and offers earlier ones', () =>
 
 test('settings lets you choose how lines are marked', () => {
   const html = renderBody(sample());
-  assert.ok(html.includes('data-setting="markStyle"') && html.includes('keeps syntax colours'));
+  assert.ok(html.includes('data-setting="markStyle"') && html.includes('never red'));
+});
+
+test('coach shows messages safely, keys without secrets, and no code marking', () => {
+  const html = renderBody(sample());
+  assert.ok(html.includes('What is &lt;ownership&gt;?'));
+  assert.ok(html.includes('via groq'));
+  assert.ok(html.includes('data-action="aiSetKey" data-id="google"') && html.includes('data-action="aiRemoveKey" data-id="groq"'));
+  assert.ok(html.includes('never marks or changes your code'));
+  assert.ok(!html.includes('gsk_'));
 });

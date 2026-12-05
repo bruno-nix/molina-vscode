@@ -31,6 +31,17 @@ export interface FileRow {
 }
 
 /** Everything the screen shows. */
+/** The AI Coach tab. */
+export interface CoachData {
+  targets: { value: string; label: string }[];
+  selected: string;
+  messages: { role: string; content: string; provider: string; model: string }[];
+  keyRows: { id: string; name: string; hasKey: boolean; usage: string; signup: string }[];
+  status: string;
+  busy: boolean;
+  fallback: boolean;
+}
+
 export interface DashboardData {
   workspace: string;
   hasWorkspace: boolean;
@@ -63,6 +74,7 @@ export interface DashboardData {
   };
   project: { id: string; name: string; started: string } | null;
   history: { id: string; name: string; started: string; ended: string | null }[];
+  coach: CoachData;
   setupDone: boolean;
   app: AppState | null;
   calendarAnchor: string;
@@ -89,6 +101,9 @@ export const COMMANDS: { id: string; title: string; text: string }[] = [
   { id: 'molina.continueProject', title: 'Continue Earlier Project', text: 'Picks an earlier project up again and keeps adding to it.' },
   { id: 'molina.exportReport', title: 'Export Report', text: 'Saves a signed report as JSON, PDF or SQL. Any later edit to the file can be detected.' },
   { id: 'molina.verifyReport', title: 'Verify Report', text: 'Checks a Molina report file. Tells you if it is genuine or was modified.' },
+  { id: 'molina.setAiKey', title: 'Add AI Key', text: 'Saves a free API key for an AI provider in VS Code\'s secret storage. The key is never shown again.' },
+  { id: 'molina.askAi', title: 'Ask AI Coach About My Selection', text: 'Asks the coach about the code you selected. Only that text is sent, only when you run this.' },
+  { id: 'molina.reviewFile', title: 'AI Coach Reviews My File', text: 'The coach reads the current file and explains mistakes in the Coach tab. It never marks or changes your code.' },
   { id: 'molina.exportStory', title: 'Export Project Story', text: 'Writes PROJECT_STORY.md in your project: structure, diagram, timeline and authorship. Share it so others can follow your work.' },
   { id: 'molina.saveMapSvg', title: 'Save Project Map as SVG', text: 'Saves the Map as a picture file (project-map.svg) you can put in a README.' },
   { id: 'molina.copyMermaid', title: 'Copy Structure as Mermaid', text: 'Copies the folder structure as text that GitHub draws as a diagram.' },
@@ -262,13 +277,37 @@ function toggle(key: string, label: string, on: boolean, hint = ''): string {
   return `<label class="switch"><input type="checkbox" data-setting="${key}" ${on ? 'checked' : ''}> <span>${esc(label)}${hint ? `<small class="muted block">${esc(hint)}</small>` : ''}</span></label>`;
 }
 
+/** Page: Coach (AI). */
+function coach(d: DashboardData): string {
+  const c = d.coach;
+  const bubbles = c.messages.length
+    ? c.messages.map((m) => `<div class="bubble ${m.role === 'user' ? 'me' : 'ai'}">${esc(m.content).replace(/\n/g, '<br>')}${m.role === 'user' ? '' : `<small class="muted block">via ${esc(m.provider)} · ${esc(m.model)}</small>`}</div>`).join('')
+    : '<p class="muted small">Ask about your code or what you are learning. Nothing is sent until you press Send, and only the text you choose.</p>';
+  const options = c.targets.length
+    ? c.targets.map((t) => `<option value="${esc(t.value)}" ${t.value === c.selected ? 'selected' : ''}>${esc(t.label)}</option>`).join('')
+    : '<option value="">Add a free key below first</option>';
+  const keys = c.keyRows.map((k) => `<div class="row2"><div><b>${esc(k.name)}</b><div class="small muted">${k.hasKey ? 'Key saved' : 'No key'} · ${esc(k.usage)}</div></div>
+      <div class="two-btn">${k.hasKey ? `<button class="btn small" data-action="aiRemoveKey" data-id="${esc(k.id)}">Remove</button>` : `<button class="btn small primary" data-action="aiSetKey" data-id="${esc(k.id)}">Add key</button><button class="btn small" data-action="openLink" data-path="${esc(k.signup)}">Get one</button>`}</div></div>`).join('');
+  return `${card('AI Coach', 'chat', `<div class="chat">${bubbles}</div>
+      <div class="form">
+        <select data-field="target">${options}</select>
+        <textarea data-field="text" rows="3" placeholder="Ask your coach..."></textarea>
+        <label class="switch"><input type="checkbox" data-field="withSelection"> <span>Include the code I selected</span></label>
+        <label class="switch"><input type="checkbox" data-field="fallback" ${c.fallback ? 'checked' : ''}> <span>Continue with another AI if this one runs out</span></label>
+        <div class="two"><button class="btn primary" data-action="aiSend" data-collect ${c.busy ? 'disabled' : ''}>${c.busy ? 'Thinking...' : 'Send'}</button><button class="btn" data-action="aiReviewFile" data-collect>Review my file</button></div>
+      </div>
+      <p class="small muted">${esc(c.status)}</p>
+      <div class="actions tight"><button class="btn small" data-action="aiClear">New conversation</button></div>`)}
+  ${card('AI keys', 'shield', `<p class="small muted">Free AI services that run on their servers, not on your computer. Keys are kept in VS Code's secret storage and are never shown here. Free tiers have limits that change: Molina shows an estimate and moves to the next AI when one runs out. The Coach never marks or changes your code.</p>${keys}`)}`;
+}
+
 /** Page: Settings. */
 function settings(d: DashboardData): string {
   const s = d.settings;
-  return `${card('Display', 'settings', toggle('highlights', 'Mark typed and pasted lines in the editor', s.highlights) + toggle('explorerBadges', 'Mark files in the Explorer', s.explorerBadges)
+  return `${card('Display', 'settings', toggle('highlights', 'Allow marks in the editor', s.highlights) + toggle('explorerBadges', 'Show a small badge on files in the Explorer', s.explorerBadges)
       + `<label class="field">How lines are marked
-        <select data-setting="markStyle">${[['both', 'Gutter icon + thin stripe (keeps syntax colours)'], ['gutter', 'Gutter icon only'], ['border', 'Thin stripe only'], ['background', 'Light background tint'], ['off', 'Do not mark lines']].map(([v, l]) => `<option value="${v}" ${s.markStyle === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
-        <small class="muted">Green = typed by you, red = pasted or inserted at once. Your code keeps its normal syntax colours.</small></label>`)}
+        <select data-setting="markStyle">${[['off', 'No marks in the editor (default)'], ['gutter', 'Small dot in the margin only'], ['border', 'Thin stripe at the line start'], ['both', 'Margin dot + thin stripe'], ['background', 'Very light tint']].map(([v, l]) => `<option value="${v}" ${s.markStyle === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <small class="muted">Off by default: marks must never be confused with errors in your code. If you turn them on they use teal (typed) and violet (pasted), never red, and never touch the words.</small></label>`)}
   ${card('Privacy and detection', 'shield', toggle('watchClipboard', 'Compare pastes with my clipboard', s.watchClipboard, 'Needed to tell a paste from typing. The text is compared in memory and never saved or sent.')
       + toggle('scanCommits', 'Look for AI markers in git commits', s.scanCommits, 'Reads commit messages in this folder only.')
       + `<label class="field">Mark an insert as suspect from this many characters<input type="number" min="10" max="500" data-setting="largeInsertChars" value="${s.largeInsertChars}"></label>`)}
@@ -320,6 +359,7 @@ export function renderBody(d: DashboardData): string {
     ['files', files(d)],
     ['map', map(d)],
     ['calendar', plan(d)],
+    ['coach', coach(d)],
     ['story', story(d)],
     ['settings', settings(d)],
     ['help', help()],
@@ -331,7 +371,7 @@ export function renderBody(d: DashboardData): string {
 /** The bottom tab bar entries: [page id, label, icon]. */
 const TABS: [string, string, string][] = [
   ['overview', 'Home', 'dashboard'], ['files', 'Files', 'folder'], ['map', 'Map', 'map'], ['calendar', 'Plan', 'calendar'],
-  ['story', 'Story', 'story'], ['settings', 'Settings', 'settings'], ['help', 'Help', 'help'],
+  ['coach', 'Coach', 'chat'], ['story', 'Story', 'story'], ['settings', 'Settings', 'settings'], ['help', 'Help', 'help'],
 ];
 
 /** The fixed frame: styles, tab bar and the script that connects clicks. */
@@ -399,6 +439,10 @@ export function shell(nonce: string, cspSource: string): string {
   nav { position:fixed; bottom:0; left:0; right:0; display:flex; border-top:1px solid var(--line); background:var(--vscode-sideBar-background, var(--vscode-editor-background)); }
   nav button { flex:1; padding:8px 0 6px; border:0; background:transparent; color:var(--muted); cursor:pointer; font:inherit; font-size:.68em; display:flex; flex-direction:column; align-items:center; gap:2px; border-top:2px solid transparent; }
   nav button.on { color:var(--g3); border-top-color:var(--g3); } nav.hidden { display:none; }
+  .chat { max-height:320px; overflow:auto; display:flex; flex-direction:column; gap:8px; margin-bottom:10px; }
+  .bubble { padding:8px 10px; border-radius:14px; max-width:92%; word-break:break-word; } .bubble.me { align-self:flex-end; background:var(--g2); color:#fff; } .bubble.ai { align-self:flex-start; background:var(--line); }
+  textarea { padding:8px 10px; border-radius:10px; border:1px solid var(--line); color:inherit; background:var(--vscode-input-background); width:100%; font:inherit; resize:vertical; }
+  .two-btn { display:flex; gap:6px; } .btn:disabled { opacity:.5; cursor:default; }
   .only-red .file-row:not(.has-red) { display:none; }
 </style></head>
 <body>
@@ -423,7 +467,7 @@ export function shell(nonce: string, cspSource: string): string {
   window.addEventListener('message', e => {
     if (e.data.type === 'goto') { tab = e.data.tab; vscode.setState({ tab, onlyRed }); show(); return; }
     if (e.data.type !== 'render') return;
-    const typing = document.activeElement && document.activeElement.matches && document.activeElement.matches('input[data-field]');
+    const typing = document.activeElement && document.activeElement.matches && document.activeElement.matches('[data-field]');
     if (typing) return; // do not wipe what the user is typing
     document.getElementById('app').innerHTML = e.data.html; show();
   });

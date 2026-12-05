@@ -8,6 +8,21 @@ and which were pasted or inserted.
 - A **Molina icon** in the Activity Bar (left side) opens the dashboard.
 - Files get a small badge in the Explorer: red `!` or green check.
 
+## AI Coach (free hosted AI, nothing runs on your laptop)
+
+The **Coach** tab chats with free AI providers that use API keys (Groq, Google Gemini, Cerebras, OpenRouter free models, Mistral, Hugging Face, SambaNova, Cohere).
+- Paste a free key with **Molina: Add AI Key**. Keys live in VS Code's secret storage and are never shown in the dashboard.
+- It shows what is left today (from the provider's own limits when it sends them, otherwise an estimate). **No hosted AI is truly unlimited for free**; free tiers have daily limits that change.
+- If an AI runs out, the conversation **continues with the next AI** that has a key.
+- **Ask AI Coach About My Selection** and **AI Coach Reviews My File** send only the code you choose, only when you run them (you confirm once).
+- The Coach explains mistakes in its own tab. **It never marks, underlines or edits your code.**
+
+## Editor marks are off by default
+
+Red lines in the editor can look like errors in your code, so Molina does **not** mark your code by default.
+You can still see typed vs pasted in the dashboard (Files tab, with a button that jumps to the lines).
+If you want marks, Settings > "How lines are marked" offers a small margin dot, a thin stripe or a very light tint in **teal and violet, never red**, and never on the words themselves.
+
 ## Projects: you decide when one starts and ends
 
 Molina only records while a project is active, so old work is never mixed into new work.
@@ -23,8 +38,7 @@ Honest limit: anyone with the key file can re-sign a changed report. This detect
 
 ## Colours that keep your syntax colours
 
-Lines are marked with a small **gutter icon and a thin stripe**, not a background, so keywords, functions, variables and comments keep their normal colours.
-Green = typed by you, red = pasted or inserted at once. Change it in Settings > "How lines are marked" (stripe, icon, light background, or off).
+In the dashboard, green = typed by you and red = pasted or inserted at once (inside Molina's own panel only).
 
 ## First time: setup
 
@@ -74,7 +88,7 @@ Molina borrows those ideas for your own project:
 ## Install
 
 ```bash
-code --install-extension molina-vscode-0.4.0.vsix
+code --install-extension molina-vscode-0.5.0.vsix
 ```
 
 Then open your `molina-practice` folder in VS Code and write code as usual.
@@ -108,6 +122,7 @@ The story data (file names, times) stays in VS Code's workspace storage on your 
 | Molina: Start New Project / End Project / Continue Earlier Project | Choose when a project starts and ends |
 | Molina: Export Signed Report (JSON, PDF, SQL) | Saves signed reports in `molina-reports/` |
 | Molina: Verify Report | Tells you if a report file was modified |
+| Molina: Add AI Key / Ask AI Coach About My Selection / AI Coach Reviews My File | The AI Coach |
 | Molina: Reset Tracking For This Workspace | Forgets all marks |
 
 ## Settings
@@ -119,8 +134,10 @@ The story data (file names, times) stays in VS Code's workspace storage on your 
 | `molina.watchClipboard` | true | Compare pastes with your clipboard (never saved or sent) |
 | `molina.scanCommits` | true | Look for AI markers in recent git commits |
 | `molina.highlights` | true | Mark typed and pasted lines |
-| `molina.markStyle` | both | `both`, `gutter`, `border`, `background` or `off` |
-| `molina.explorerBadges` | true | Show `!` and check marks in the Explorer |
+| `molina.markStyle` | off | `off`, `gutter`, `border`, `both` or `background` (teal/violet, never red) |
+| `molina.aiFallback` | true | Continue with another AI when one runs out |
+| `molina.aiFallbackOrder` | empty | Provider ids to try next, e.g. `groq,cerebras,google` |
+| `molina.explorerBadges` | false | Small badge on files in the Explorer |
 | `molina.largeInsertChars` | 40 | Inserts this long that are not from your clipboard are marked suspect |
 
 ## How it decides
@@ -146,7 +163,7 @@ Use it to keep yourself honest and to show your work, not to accuse anyone.
 ```bash
 npm install
 npm test            # compile and run the tests
-npm run package     # builds molina-vscode-0.4.0.vsix
+npm run package     # builds molina-vscode-0.5.0.vsix
 ```
 
 Read the files in this order:

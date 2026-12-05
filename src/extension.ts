@@ -29,6 +29,8 @@ import { parseIcs } from './ics';
 import { addDays, isDate, isTime, todayLocal } from './dates';
 import { readAppState, resolveDataFolder } from './appconfig';
 import { loadKey, seal, signText, verify, verifyText } from './integrity';
+import { chat as aiChat, ChatError, fallbackOrder, markExhausted, record as recordUsage, Target, todayUsage, Usage, usageLabel, ChatMessage } from './ai';
+import { PROVIDERS } from './providers';
 import { buildReport, Project, simplePdf, toPdfLines, toSql } from './report';
 
 /** What we remember about one open file. */
@@ -70,6 +72,12 @@ let linkedCalendars: { id: string; name: string; url: string }[] = [];
 const calendarCache = new Map<string, CalEvent[]>();     // events read from each linked calendar
 let calendarStatus = '';
 let calendarWeeks = 0;                                   // how many weeks the calendar is moved from today
+// --- AI Coach ---
+let coachMessages: { role: string; content: string; provider: string; model: string }[] = [];
+let aiUsage: Usage = {};
+let coachStatus = '';
+let coachBusy = false;
+let keySet = new Set<string>();                          // which providers have a saved key (never the keys themselves)
 let projects: Project[] = [];                            // every project you started in this workspace
 let activeProject: Project | null = null;                // null = not tracking
 let setupDone = true;                                    // false until the first-run setup is finished
@@ -83,7 +91,7 @@ let flaggedStyle: vscode.TextEditorDecorationType;
 function createStyles(): void {
   typedStyle?.dispose();
   flaggedStyle?.dispose();
-  const mode = vscode.workspace.getConfiguration('molina').get<string>('markStyle', 'both');
+  const mode = vscode.workspace.getConfiguration('molina').get<string>('markStyle', 'off');
   const make = (color: string, soft: string, icon: string): vscode.TextEditorDecorationType => {
     const options: vscode.DecorationRenderOptions = {
       isWholeLine: true,
@@ -102,8 +110,8 @@ function createStyles(): void {
     if (mode === 'background') options.backgroundColor = soft;
     return vscode.window.createTextEditorDecorationType(options);
   };
-  typedStyle = make('rgba(46, 160, 67, 0.9)', 'rgba(46, 160, 67, 0.10)', 'gutter-typed.svg');
-  flaggedStyle = make('rgba(248, 81, 73, 0.95)', 'rgba(248, 81, 73, 0.12)', 'gutter-flagged.svg');
+  typedStyle = make('rgba(20, 184, 166, 0.9)', 'rgba(20, 184, 166, 0.08)', 'gutter-typed.svg');
+  flaggedStyle = make('rgba(137, 87, 229, 0.95)', 'rgba(137, 87, 229, 0.10)', 'gutter-flagged.svg');
 }
 
 /** Is this a normal file inside the workspace that we should track? */
@@ -188,7 +196,7 @@ function blankChecker(text: string): (i: number) => boolean {
 /** Colours the lines of one editor. */
 function paint(editor: vscode.TextEditor): void {
   const doc = editor.document;
-  const markStyle = vscode.workspace.getConfiguration('molina').get<string>('markStyle', 'both');
+  const markStyle = vscode.workspace.getConfiguration('molina').get<string>('markStyle', 'off');
   if (!isTrackable(doc) || !highlightsOn || markStyle === 'off') {
     editor.setDecorations(typedStyle, []);
     editor.setDecorations(flaggedStyle, []);
@@ -300,17 +308,17 @@ class MarkProvider implements vscode.FileDecorationProvider {
   }
 
   provideFileDecoration(uri: vscode.Uri): vscode.FileDecoration | undefined {
-    if (!vscode.workspace.getConfiguration('molina').get<boolean>('explorerBadges', true)) return undefined;
+    if (!vscode.workspace.getConfiguration('molina').get<boolean>('explorerBadges', false)) return undefined;
     const key = relOfUri(uri);
     const t = key ? tracked.get(key) : undefined;
     if (!t) return undefined;
     const c = countLines(t.marks, blankChecker(t.lastText));
     const flagged = c.pasted + c.suspect;
     if (flagged > 0) {
-      return new vscode.FileDecoration('!', `Molina: ${flagged} pasted or inserted lines`, new vscode.ThemeColor('charts.red'));
+      return new vscode.FileDecoration('!', `Molina: ${flagged} pasted or inserted lines`, new vscode.ThemeColor('charts.purple'));
     }
     if (c.typed > 0) {
-      return new vscode.FileDecoration('✓', 'Molina: typed by you', new vscode.ThemeColor('charts.green'));
+      return new vscode.FileDecoration('✓', 'Molina: typed by you', new vscode.ThemeColor('charts.blue'));
     }
     return undefined;
   }
@@ -374,6 +382,7 @@ function tickFocus(): void {
 
 /** Saves the recorded story data so it survives closing VS Code. */
 function saveState(): void {
+  void extContext.workspaceState.update('molina.coach', coachMessages.slice(-40));
   if (!activeProject) return;
   void extContext.workspaceState.update(pk('events'), events);
   void extContext.workspaceState.update(pk('focusByFile'), focusByFile);
@@ -451,17 +460,18 @@ function getData(): DashboardData {
     daysWorked: days.size,
     settings: {
       highlights: highlightsOn,
-      explorerBadges: cfg.get<boolean>('explorerBadges', true),
+      explorerBadges: cfg.get<boolean>('explorerBadges', false),
       largeInsertChars: cfg.get<number>('largeInsertChars', DEFAULT_LARGE_INSERT),
       dataFolder: cfg.get<string>('dataFolder', ''),
       resolvedFolder: dataFolder(),
       appCommand: cfg.get<string>('appCommand', 'molina'),
       watchClipboard: cfg.get<boolean>('watchClipboard', true),
       scanCommits: cfg.get<boolean>('scanCommits', true),
-      markStyle: cfg.get<string>('markStyle', 'both'),
+      markStyle: cfg.get<string>('markStyle', 'off'),
     },
     project: activeProject ? { id: activeProject.id, name: activeProject.name, started: activeProject.started } : null,
     history: projects.filter((p) => p !== activeProject).slice(-3).reverse().map((p) => ({ id: p.id, name: p.name, started: p.started, ended: p.ended })),
+    coach: coachData(),
     setupDone,
     app,
     calendarAnchor: anchor,
@@ -479,7 +489,8 @@ function getData(): DashboardData {
 /** Opens a file and selects the given line. */
 async function openFile(relative: string, line: number): Promise<void> {
   const folder = vscode.workspace.workspaceFolders?.[0];
-  if (!folder || relative === '') return;
+  // Only files inside the open project (no absolute paths, no "..").
+  if (!folder || relative === '' || path.isAbsolute(relative) || relative.split(/[\\/]/).includes('..')) return;
   const doc = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(folder.uri, relative));
   const row = Math.max(0, Math.min(line - 1, doc.lineCount - 1));
   const range = new vscode.Range(row, 0, row, doc.lineAt(row).text.length);
@@ -834,6 +845,120 @@ async function verifyReportFile(): Promise<void> {
   else void vscode.window.showWarningMessage('Molina: UNSIGNED. This file has no Molina signature.');
 }
 
+
+// ---------------------------------------------------------------------------
+// AI Coach (hosted AI with your own free API keys; it never marks your code)
+// ---------------------------------------------------------------------------
+
+const keyName = (id: string): string => `molina.key.${id}`;
+
+/** Which providers have a key saved (only yes/no is kept in memory). */
+async function refreshKeys(): Promise<void> {
+  const found = new Set<string>();
+  for (const p of PROVIDERS) if (await extContext.secrets.get(keyName(p.id))) found.add(p.id);
+  keySet = found;
+  scheduleRefresh();
+}
+
+/** Saves a key in VS Code's secret storage (it is never shown again). */
+async function setAiKey(providerId?: string): Promise<void> {
+  let id = providerId;
+  if (!id) {
+    const pick = await vscode.window.showQuickPick(PROVIDERS.map((p) => ({ label: p.name, description: p.note, id: p.id })), { placeHolder: 'Which provider is the key for?' });
+    id = pick?.id;
+  }
+  const provider = PROVIDERS.find((p) => p.id === id);
+  if (!provider) return;
+  const key = await vscode.window.showInputBox({ prompt: `Paste your free ${provider.name} API key`, password: true, ignoreFocusOut: true });
+  if (!key || key.trim() === '') return;
+  await extContext.secrets.store(keyName(provider.id), key.trim());
+  await refreshKeys();
+  vscode.window.showInformationMessage(`Molina: ${provider.name} key saved. It is kept in VS Code's secret storage.`);
+}
+
+/** The data the Coach tab shows. */
+function coachData(): DashboardData['coach'] {
+  const today = todayLocal();
+  const targets: { value: string; label: string }[] = [];
+  for (const p of PROVIDERS) {
+    if (!keySet.has(p.id)) continue;
+    for (const m of p.models) targets.push({ value: `${p.id}/${m.id}`, label: `${p.name} · ${m.label}` });
+  }
+  const saved = extContext.globalState.get<string>('molina.aiTarget', '');
+  return {
+    targets,
+    selected: targets.some((t) => t.value === saved) ? saved : targets[0]?.value ?? '',
+    messages: coachMessages.slice(-30),
+    keyRows: PROVIDERS.map((p) => ({ id: p.id, name: p.name, hasKey: keySet.has(p.id), usage: usageLabel(p, todayUsage(aiUsage, p.id, today)), signup: p.signup })),
+    status: coachStatus,
+    busy: coachBusy,
+    fallback: vscode.workspace.getConfiguration('molina').get<boolean>('aiFallback', true),
+  };
+}
+
+/** The code the user chose to share: their selection, or the whole current file. Nothing else is ever sent. */
+function chosenCode(what: 'selection' | 'file'): string {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor) return '';
+  const doc = editor.document;
+  const text = what === 'selection' && !editor.selection.isEmpty ? doc.getText(editor.selection) : what === 'file' ? doc.getText() : '';
+  return text ? `File: ${path.basename(doc.fileName)}\n\`\`\`\n${text.slice(0, 12_000)}\n\`\`\`` : '';
+}
+
+/** Sends a message to the Coach. Falls back to the next AI when one runs out. */
+async function askCoach(question: string, attach: 'none' | 'selection' | 'file', target: string, fallback: boolean): Promise<void> {
+  if (coachBusy || question.trim() === '') return;
+  const consent = extContext.globalState.get<boolean>('molina.aiConsent', false);
+  if (!consent) {
+    const ok = await vscode.window.showWarningMessage('The AI Coach sends the message (and any code you choose to include) to the AI provider you picked. Nothing is sent automatically. Continue?', { modal: true }, 'I understand');
+    if (ok !== 'I understand') return;
+    await extContext.globalState.update('molina.aiConsent', true);
+  }
+  const first: Target | undefined = target.includes('/') ? { provider: target.split('/')[0], model: target.slice(target.indexOf('/') + 1) } : undefined;
+  if (!first || !keySet.has(first.provider)) {
+    coachStatus = 'Add a free key and pick an AI first (see "AI keys" below).';
+    return scheduleRefresh();
+  }
+  await extContext.globalState.update('molina.aiTarget', target);
+  const code = attach === 'none' ? '' : chosenCode(attach);
+  const userText = code ? `${question}\n\n${code}` : question;
+  const history: ChatMessage[] = coachMessages.slice(-12).map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }));
+  coachMessages.push({ role: 'user', content: code ? `${question}\n[sent: ${attach === 'file' ? 'current file' : 'selected code'}]` : question, provider: '', model: '' });
+  coachBusy = true;
+  coachStatus = 'Thinking...';
+  scheduleRefresh();
+
+  const today = todayLocal();
+  const saved = (vscode.workspace.getConfiguration('molina').get<string>('aiFallbackOrder', '') ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+  const order = fallback ? fallbackOrder(first, keySet, aiUsage, today, saved) : [first];
+  const notes: string[] = [];
+  const system = 'You are a patient coding coach for a student. Explain WHY, not only what. Be short. Point out mistakes kindly and show the fix. You only see what the student sends.';
+  let answered = false;
+  for (const t of order) {
+    const provider = PROVIDERS.find((p) => p.id === t.provider);
+    const key = await extContext.secrets.get(keyName(t.provider));
+    if (!provider || !key) continue;
+    try {
+      const reply = await aiChat(provider.baseUrl, key, t.model, [{ role: 'system', content: system }, ...history, { role: 'user', content: userText }]);
+      aiUsage = recordUsage(aiUsage, provider.id, reply.tokens, reply.remRequests, reply.remTokens, today);
+      coachMessages.push({ role: 'assistant', content: reply.text, provider: provider.name, model: t.model });
+      answered = true;
+      break;
+    } catch (err) {
+      const e = err as ChatError;
+      if (e.kind === 'rate') {
+        aiUsage = markExhausted(aiUsage, provider.id, today);
+        notes.push(`${provider.name} ran out for now, continued with the next AI.`);
+      } else if (e.kind === 'auth') notes.push(`${provider.name} rejected the key.`);
+      else notes.push(`${provider.name}: ${e.message}`);
+    }
+  }
+  void extContext.globalState.update('molina.aiUsage', aiUsage);
+  coachBusy = false;
+  coachStatus = answered ? notes.join(' ') : `No AI could answer. ${notes.join(' ')}`;
+  scheduleRefresh();
+}
+
 /** Handles every message that comes from the dashboard buttons. */
 async function handleMessage(m: { type: string; [key: string]: unknown }): Promise<void> {
   const cfg = vscode.workspace.getConfiguration('molina');
@@ -856,9 +981,12 @@ async function handleMessage(m: { type: string; [key: string]: unknown }): Promi
       await refreshFileList();
       scheduleRefresh();
       return;
-    case 'setSetting':
-      await cfg.update(String(m.key), m.value, vscode.ConfigurationTarget.Global);
+    case 'setSetting': {
+      // Only Molina's own settings can be changed from the dashboard.
+      const allowed = ['highlights', 'explorerBadges', 'largeInsertChars', 'dataFolder', 'appCommand', 'watchClipboard', 'scanCommits', 'markStyle', 'aiFallback'];
+      if (allowed.includes(String(m.key))) await cfg.update(String(m.key), m.value, vscode.ConfigurationTarget.Global);
       return;
+    }
     case 'chooseFolder': {
       const picked = await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false, canSelectMany: false });
       if (picked?.[0]) await cfg.update('dataFolder', picked[0].fsPath, vscode.ConfigurationTarget.Global);
@@ -897,7 +1025,31 @@ async function handleMessage(m: { type: string; [key: string]: unknown }): Promi
       setupDone = false;
       await extContext.globalState.update('molina.setupDone', false);
       return scheduleRefresh();
-    case 'runCommand': return void vscode.commands.executeCommand(String(m.command ?? ''));
+    case 'runCommand': {
+      // Only Molina's own commands can be run from the dashboard.
+      const command = String(m.command ?? '');
+      if (/^molina\.[A-Za-z]+$/.test(command)) await vscode.commands.executeCommand(command);
+      return;
+    }
+    case 'aiSend': {
+      const f = (m.fields ?? {}) as Record<string, unknown>;
+      return askCoach(String(f.text ?? ''), f.withSelection ? 'selection' : 'none', String(f.target ?? ''), Boolean(f.fallback));
+    }
+    case 'aiReviewFile': {
+      const f = (m.fields ?? {}) as Record<string, unknown>;
+      return askCoach('Review this file for mistakes. Explain each problem simply and show how to fix it. Do not rewrite everything.', 'file', String(f.target ?? ''), Boolean(f.fallback));
+    }
+    case 'aiSetKey': return setAiKey(String(m.id ?? ''));
+    case 'aiRemoveKey': {
+      await extContext.secrets.delete(keyName(String(m.id ?? '')));
+      return refreshKeys();
+    }
+    case 'aiClear': coachMessages = []; coachStatus = ''; return scheduleRefresh();
+    case 'openLink': {
+      const link = String(m.path ?? '');
+      if (PROVIDERS.some((p) => p.signup === link)) await vscode.env.openExternal(vscode.Uri.parse(link));
+      return;
+    }
   }
 }
 
@@ -928,6 +1080,9 @@ export function activate(context: vscode.ExtensionContext): void {
   }
   loadProjectData();
   createStyles();
+  aiUsage = context.globalState.get<Usage>('molina.aiUsage', {});
+  coachMessages = context.workspaceState.get('molina.coach', []);
+  void refreshKeys();
 
   // The dashboard screen (side bar and big view) and the Explorer badges.
   dashboard = new Dashboard({ getData, handle: (m) => void handleMessage(m) });
@@ -988,6 +1143,19 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     vscode.commands.registerCommand('molina.openDashboard', () => dashboard.openPanel()),
+    vscode.commands.registerCommand('molina.setAiKey', () => setAiKey()),
+    vscode.commands.registerCommand('molina.askAi', async () => {
+      const q = await vscode.window.showInputBox({ prompt: 'Ask the AI Coach (your selected code is included)', ignoreFocusOut: true });
+      if (!q) return;
+      await showDashboard('coach');
+      const target = extContext.globalState.get<string>('molina.aiTarget', '') || coachData().selected;
+      await askCoach(q, 'selection', target, vscode.workspace.getConfiguration('molina').get<boolean>('aiFallback', true));
+    }),
+    vscode.commands.registerCommand('molina.reviewFile', async () => {
+      await showDashboard('coach');
+      const target = extContext.globalState.get<string>('molina.aiTarget', '') || coachData().selected;
+      await askCoach('Review this file for mistakes. Explain each problem simply and show how to fix it. Do not rewrite everything.', 'file', target, vscode.workspace.getConfiguration('molina').get<boolean>('aiFallback', true));
+    }),
     vscode.commands.registerCommand('molina.startProject', async () => {
       const folder = vscode.workspace.workspaceFolders?.[0];
       if (!folder) return void vscode.window.showWarningMessage('Molina: open a folder first.');
