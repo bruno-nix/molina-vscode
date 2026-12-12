@@ -5,7 +5,7 @@ shows it in a dashboard inside VS Code, and tells Molina which lines you typed
 and which were pasted or inserted.
 
 - **Green** line: you typed it. **Red** line: pasted, or inserted all at once.
-- A **Molina icon** in the Activity Bar (left side) opens the dashboard
+- A **Molina icon** in the Activity Bar (left side) opens the dashboard.
 - Files get a small badge in the Explorer: red `!` or green check.
 
 ## AI Coach (free hosted AI, nothing runs on your laptop)
